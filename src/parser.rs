@@ -856,3 +856,734 @@ fn can_start_expr(kind: &TokenKind) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::tokenize;
+
+    // ---- Helpers ------------------------------------------------------
+
+    fn parse_ok(source: &str) -> Program {
+        let tokens = tokenize(source).expect("lexing should succeed");
+        match parse_program(&tokens) {
+            Ok(program) => program,
+            Err(err) => panic!("parse failed: {}", err.render("test.rs", source)),
+        }
+    }
+
+    fn parse_err(source: &str) -> CompileError {
+        let tokens = tokenize(source).expect("lexing should succeed");
+        match parse_program(&tokens) {
+            Ok(program) => panic!("expected a parse error, got {program:?}"),
+            Err(err) => err,
+        }
+    }
+
+    /// Parses a single expression, which must use up all the input.
+    fn parse_expr_ok(source: &str) -> Expr {
+        let tokens = tokenize(source).expect("lexing should succeed");
+        let mut parser = Parser::new(&tokens);
+        let result = parser.parse_expr();
+        let expr = match result {
+            Ok(expr) => expr,
+            Err(err) => panic!("parse failed: {}", err.render("test.rs", source)),
+        };
+        assert!(
+            parser.at(&TokenKind::Eof),
+            "unparsed input after expression: {:?}",
+            parser.peek()
+        );
+        expr
+    }
+
+    fn parse_expr_err(source: &str) -> CompileError {
+        let tokens = tokenize(source).expect("lexing should succeed");
+        let mut parser = Parser::new(&tokens);
+        match parser.parse_expr() {
+            Ok(expr) => panic!("expected a parse error, got {expr:?}"),
+            Err(err) => err,
+        }
+    }
+
+    /// Parses an expression and shows it as an S-expression.
+    fn sexpr_of(source: &str) -> String {
+        sexpr(&parse_expr_ok(source))
+    }
+
+    /// Parses `fn f() <block>` and shows the body as an S-expression.
+    fn block_of(block_source: &str) -> String {
+        let program = parse_ok(&format!("fn f() {block_source}"));
+        match &program.items[0] {
+            Item::Fn(decl) => sexpr_block(&decl.body),
+            Item::Struct(_) => unreachable!(),
+        }
+    }
+
+    /// A compact, fully parenthesized rendering of an expression, so tests
+    /// can state the expected tree shape on one line.
+    fn sexpr(expr: &Expr) -> String {
+        match &expr.kind {
+            ExprKind::IntLit(value) => value.to_string(),
+            ExprKind::BoolLit(value) => value.to_string(),
+            ExprKind::UnitLit => "()".to_string(),
+            ExprKind::Ident(name) => name.clone(),
+            ExprKind::Unary { op, expr } => format!("({} {})", op.symbol(), sexpr(expr)),
+            ExprKind::Binary { op, lhs, rhs } => {
+                format!("({} {} {})", op.symbol(), sexpr(lhs), sexpr(rhs))
+            }
+            ExprKind::Assign { target, value } => {
+                format!("(= {} {})", sexpr(target), sexpr(value))
+            }
+            ExprKind::Call { callee, args } => {
+                let mut out = format!("(call {}", callee.text);
+                for arg in args {
+                    out.push(' ');
+                    out.push_str(&sexpr(arg));
+                }
+                out.push(')');
+                out
+            }
+            ExprKind::Field { base, field } => format!("(. {} {})", sexpr(base), field.text),
+            ExprKind::StructLit { name, fields } => {
+                let mut out = format!("(struct {}", name.text);
+                for (field_name, value) in fields {
+                    out.push_str(&format!(" ({} {})", field_name.text, sexpr(value)));
+                }
+                out.push(')');
+                out
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                let mut out = format!("(if {} {}", sexpr(cond), sexpr_block(then_block));
+                match else_branch {
+                    Some(ElseBranch::Block(block)) => {
+                        out.push(' ');
+                        out.push_str(&sexpr_block(block));
+                    }
+                    Some(ElseBranch::If(else_if)) => {
+                        out.push(' ');
+                        out.push_str(&sexpr(else_if));
+                    }
+                    None => {}
+                }
+                out.push(')');
+                out
+            }
+            ExprKind::While { cond, body } => {
+                format!("(while {} {})", sexpr(cond), sexpr_block(body))
+            }
+            ExprKind::Loop { body } => format!("(loop {})", sexpr_block(body)),
+            ExprKind::Break => "break".to_string(),
+            ExprKind::Return(None) => "return".to_string(),
+            ExprKind::Return(Some(value)) => format!("(return {})", sexpr(value)),
+            ExprKind::Block(block) => sexpr_block(block),
+        }
+    }
+
+    /// `{stmt; stmt; tail}`. A statement with a `;` is shown with one, a
+    /// block-like statement without.
+    fn sexpr_block(block: &Block) -> String {
+        let mut parts = Vec::new();
+        for stmt in &block.stmts {
+            let part = match &stmt.kind {
+                StmtKind::Let {
+                    name,
+                    mutable,
+                    ty,
+                    init,
+                } => {
+                    let mut text = String::from("(let ");
+                    if *mutable {
+                        text.push_str("mut ");
+                    }
+                    text.push_str(&name.text);
+                    if let Some(ty) = ty {
+                        match &ty.kind {
+                            TypeKind::Named(type_name) => text.push_str(&format!(": {type_name}")),
+                            TypeKind::Unit => text.push_str(": ()"),
+                        }
+                    }
+                    text.push_str(&format!(" {});", sexpr(init)));
+                    text
+                }
+                StmtKind::Expr {
+                    expr,
+                    has_semicolon: true,
+                } => format!("{};", sexpr(expr)),
+                StmtKind::Expr {
+                    expr,
+                    has_semicolon: false,
+                } => sexpr(expr),
+            };
+            parts.push(part);
+        }
+        if let Some(tail) = &block.tail {
+            parts.push(sexpr(tail));
+        }
+        format!("{{{}}}", parts.join(" "))
+    }
+
+    // ---- Precedence and associativity ---------------------------------
+
+    #[test]
+    fn multiplication_binds_tighter_than_addition() {
+        assert_eq!(sexpr_of("1 + 2 * 3"), "(+ 1 (* 2 3))");
+        assert_eq!(sexpr_of("1 * 2 + 3"), "(+ (* 1 2) 3)");
+        assert_eq!(sexpr_of("a * b + c * d"), "(+ (* a b) (* c d))");
+    }
+
+    #[test]
+    fn subtraction_is_left_associative() {
+        assert_eq!(sexpr_of("a - b - c"), "(- (- a b) c)");
+        assert_eq!(sexpr_of("a / b % c * d"), "(* (% (/ a b) c) d)");
+    }
+
+    #[test]
+    fn assignment_is_right_associative() {
+        assert_eq!(sexpr_of("a = b = c"), "(= a (= b c))");
+    }
+
+    #[test]
+    fn assignment_has_lowest_precedence() {
+        assert_eq!(sexpr_of("x = y || z"), "(= x (|| y z))");
+        assert_eq!(sexpr_of("p.x = p.x + 1"), "(= (. p x) (+ (. p x) 1))");
+    }
+
+    #[test]
+    fn unary_minus_binds_tighter_than_multiplication() {
+        assert_eq!(sexpr_of("-a * b"), "(* (- a) b)");
+        assert_eq!(sexpr_of("a * -b"), "(* a (- b))");
+        assert_eq!(sexpr_of("--a"), "(- (- a))");
+    }
+
+    #[test]
+    fn logical_operator_precedence() {
+        assert_eq!(sexpr_of("!a && b || c"), "(|| (&& (! a) b) c)");
+        assert_eq!(sexpr_of("a || b && c"), "(|| a (&& b c))");
+        assert_eq!(sexpr_of("a || b || c"), "(|| (|| a b) c)");
+    }
+
+    #[test]
+    fn comparison_sits_between_logic_and_arithmetic() {
+        assert_eq!(sexpr_of("a + 1 < b * 2"), "(< (+ a 1) (* b 2))");
+        assert_eq!(sexpr_of("a == b && c != d"), "(&& (== a b) (!= c d))");
+        assert_eq!(sexpr_of("a <= b || a >= c"), "(|| (<= a b) (>= a c))");
+    }
+
+    #[test]
+    fn postfix_binds_tightest() {
+        assert_eq!(sexpr_of("f(x).y.z"), "(. (. (call f x) y) z)");
+        assert_eq!(sexpr_of("-a.b"), "(- (. a b))");
+        assert_eq!(sexpr_of("!f(x)"), "(! (call f x))");
+    }
+
+    #[test]
+    fn parentheses_override_precedence() {
+        assert_eq!(sexpr_of("(1 + 2) * 3"), "(* (+ 1 2) 3)");
+        assert_eq!(sexpr_of("a - (b - c)"), "(- a (- b c))");
+    }
+
+    #[test]
+    fn call_arguments() {
+        assert_eq!(sexpr_of("f()"), "(call f)");
+        assert_eq!(
+            sexpr_of("f(1, a + b, g(c))"),
+            "(call f 1 (+ a b) (call g c))"
+        );
+        assert_eq!(sexpr_of("f(1, 2,)"), "(call f 1 2)");
+    }
+
+    #[test]
+    fn literals() {
+        assert_eq!(sexpr_of("true"), "true");
+        assert_eq!(sexpr_of("false"), "false");
+        assert_eq!(sexpr_of("()"), "()");
+        assert_eq!(sexpr_of("9223372036854775807"), "9223372036854775807");
+    }
+
+    #[test]
+    fn spans_of_binary_and_paren_expressions() {
+        let expr = parse_expr_ok("(a + b) * c");
+        assert_eq!(expr.span, Span::new(0, 11));
+        match &expr.kind {
+            ExprKind::Binary { lhs, rhs, .. } => {
+                // The parenthesized operand's span includes the parentheses.
+                assert_eq!(lhs.span, Span::new(0, 7));
+                assert_eq!(rhs.span, Span::new(10, 11));
+            }
+            other => panic!("expected a binary expression, got {other:?}"),
+        }
+    }
+
+    // ---- Comparison chaining ------------------------------------------
+
+    #[test]
+    fn error_on_chained_comparison() {
+        let err = parse_expr_err("a < b < c");
+        assert!(
+            err.message
+                .starts_with("comparison operators cannot be chained")
+        );
+        assert!(err.message.contains("`a < b && b < c`"));
+        // Points at the second operator.
+        assert_eq!(err.span, Span::new(6, 7));
+    }
+
+    #[test]
+    fn error_on_chained_mixed_comparisons() {
+        let err = parse_expr_err("a == b != c");
+        assert_eq!(err.span, Span::new(7, 9));
+        let err = parse_expr_err("a < b + 1 >= c");
+        assert_eq!(err.span, Span::new(10, 12));
+    }
+
+    #[test]
+    fn comparisons_can_be_combined_with_logic_or_parentheses() {
+        assert_eq!(sexpr_of("a < b && b < c"), "(&& (< a b) (< b c))");
+        assert_eq!(sexpr_of("(a < b) == c"), "(== (< a b) c)");
+        assert_eq!(sexpr_of("a == (b < c)"), "(== a (< b c))");
+    }
+
+    // ---- Assignment targets -------------------------------------------
+
+    #[test]
+    fn assignment_to_variables_and_fields() {
+        assert_eq!(sexpr_of("x = 1"), "(= x 1)");
+        assert_eq!(sexpr_of("a.b.c = 1"), "(= (. (. a b) c) 1)");
+        assert_eq!(sexpr_of("(x) = 1"), "(= x 1)");
+    }
+
+    #[test]
+    fn error_on_invalid_assignment_target() {
+        let cases = ["1 = 2", "f(x) = 1", "-a = 1", "f().x = 1", "a + b = c"];
+        for source in cases {
+            let err = parse_expr_err(source);
+            assert_eq!(
+                err.message, "invalid left-hand side of assignment",
+                "for {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_assignment_target_span_covers_target() {
+        let err = parse_expr_err("a + b = c");
+        assert_eq!(err.span, Span::new(0, 5));
+    }
+
+    // ---- i64::MIN -----------------------------------------------------
+
+    #[test]
+    fn negated_two_to_the_63_folds_to_i64_min() {
+        let expr = parse_expr_ok("-9223372036854775808");
+        assert_eq!(expr.kind, ExprKind::IntLit(i64::MIN));
+        assert_eq!(expr.span, Span::new(0, 20));
+    }
+
+    #[test]
+    fn i64_min_folding_allows_whitespace_and_operators() {
+        assert_eq!(sexpr_of("- 9223372036854775808"), "-9223372036854775808");
+        assert_eq!(
+            sexpr_of("-9223372036854775808 * 2"),
+            "(* -9223372036854775808 2)"
+        );
+        assert_eq!(
+            sexpr_of("--9223372036854775808"),
+            "(- -9223372036854775808)"
+        );
+        assert_eq!(
+            sexpr_of("x - -9223372036854775808"),
+            "(- x -9223372036854775808)"
+        );
+    }
+
+    #[test]
+    fn negating_small_literals_is_not_folded() {
+        assert_eq!(sexpr_of("-5"), "(- 5)");
+        assert_eq!(sexpr_of("-9223372036854775807"), "(- 9223372036854775807)");
+    }
+
+    #[test]
+    fn error_on_two_to_the_63_without_minus() {
+        let err = parse_expr_err("9223372036854775808");
+        assert_eq!(err.message, "integer literal out of range for i64");
+        assert_eq!(err.span, Span::new(0, 19));
+    }
+
+    #[test]
+    fn error_on_two_to_the_63_not_directly_after_minus() {
+        // Parenthesized: the minus's operand is the parenthesized expression.
+        let err = parse_expr_err("-(9223372036854775808)");
+        assert_eq!(err.message, "integer literal out of range for i64");
+        assert_eq!(err.span, Span::new(2, 21));
+
+        // Binary minus, not unary.
+        let err = parse_expr_err("1 - 9223372036854775808");
+        assert_eq!(err.span, Span::new(4, 23));
+
+        // The minus's operand is the field access, not the literal.
+        let err = parse_expr_err("-9223372036854775808.x");
+        assert_eq!(err.span, Span::new(1, 20));
+    }
+
+    // ---- Struct literals and the condition restriction ----------------
+
+    #[test]
+    fn struct_literal() {
+        assert_eq!(
+            sexpr_of("Point { x: 1, y: a + b }"),
+            "(struct Point (x 1) (y (+ a b)))"
+        );
+        assert_eq!(sexpr_of("P { x: 1, }"), "(struct P (x 1))");
+        assert_eq!(sexpr_of("Empty {}"), "(struct Empty)");
+        assert_eq!(
+            sexpr_of("P { x: Q { y: 2 } }.x"),
+            "(. (struct P (x (struct Q (y 2)))) x)"
+        );
+    }
+
+    #[test]
+    fn if_condition_is_not_a_struct_literal() {
+        assert_eq!(sexpr_of("if x { 1 } else { 2 }"), "(if x {1} {2})");
+    }
+
+    #[test]
+    fn while_condition_is_not_a_struct_literal() {
+        assert_eq!(
+            sexpr_of("while running { step(); }"),
+            "(while running {(call step);})"
+        );
+    }
+
+    #[test]
+    fn restriction_applies_to_all_operands_of_the_condition() {
+        assert_eq!(sexpr_of("if a == b { 1 }"), "(if (== a b) {1})");
+        assert_eq!(sexpr_of("if !done { 1 }"), "(if (! done) {1})");
+    }
+
+    #[test]
+    fn struct_literal_allowed_in_parentheses_inside_condition() {
+        assert_eq!(
+            sexpr_of("if (P { x: 1 }).x > 0 { }"),
+            "(if (> (. (struct P (x 1)) x) 0) {})"
+        );
+    }
+
+    #[test]
+    fn struct_literal_allowed_in_call_arguments_inside_condition() {
+        assert_eq!(
+            sexpr_of("if check(P { x: 1 }) { }"),
+            "(if (call check (struct P (x 1))) {})"
+        );
+    }
+
+    #[test]
+    fn struct_literal_allowed_in_blocks_inside_condition() {
+        assert_eq!(
+            sexpr_of("if { P { x: 1 } }.x > 0 { }"),
+            "(if (> (. {(struct P (x 1))} x) 0) {})"
+        );
+    }
+
+    #[test]
+    fn unparenthesized_struct_literal_in_condition_is_an_error() {
+        // `P` is the condition and `{ x: 1 }` the body, which fails at `:`.
+        let err = parse_err("fn f() { if a == P { x: 1 } { } }");
+        assert_eq!(err.message, "expected `;`, found `:`");
+    }
+
+    // ---- Control flow expressions -------------------------------------
+
+    #[test]
+    fn else_if_chain() {
+        assert_eq!(
+            sexpr_of("if a { 1 } else if b { 2 } else { 3 }"),
+            "(if a {1} (if b {2} {3}))"
+        );
+    }
+
+    #[test]
+    fn if_as_an_operand() {
+        assert_eq!(
+            sexpr_of("1 + if c { 2 } else { 3 }"),
+            "(+ 1 (if c {2} {3}))"
+        );
+    }
+
+    #[test]
+    fn loop_break_and_return() {
+        assert_eq!(sexpr_of("loop { break; }"), "(loop {break;})");
+        assert_eq!(block_of("{ return; }"), "{return;}");
+        assert_eq!(block_of("{ return }"), "{return}");
+        assert_eq!(block_of("{ return a + 1; }"), "{(return (+ a 1));}");
+    }
+
+    // ---- Blocks: tail expression vs statements ------------------------
+
+    #[test]
+    fn trailing_expression_is_the_tail() {
+        let program = parse_ok("fn f() { 1 }");
+        let Item::Fn(decl) = &program.items[0] else {
+            panic!("expected a function");
+        };
+        assert!(decl.body.stmts.is_empty());
+        assert!(decl.body.tail.is_some());
+        assert_eq!(block_of("{ 1 }"), "{1}");
+    }
+
+    #[test]
+    fn expression_with_semicolon_is_a_statement() {
+        let program = parse_ok("fn f() { 1; }");
+        let Item::Fn(decl) = &program.items[0] else {
+            panic!("expected a function");
+        };
+        assert_eq!(decl.body.stmts.len(), 1);
+        assert!(decl.body.tail.is_none());
+        assert_eq!(block_of("{ 1; }"), "{1;}");
+    }
+
+    #[test]
+    fn trailing_if_is_the_tail() {
+        assert_eq!(block_of("{ if c { 1 } else { 2 } }"), "{(if c {1} {2})}");
+        let program = parse_ok("fn f() { if c { 1 } else { 2 } }");
+        let Item::Fn(decl) = &program.items[0] else {
+            panic!("expected a function");
+        };
+        assert!(decl.body.stmts.is_empty());
+        assert!(decl.body.tail.is_some());
+    }
+
+    #[test]
+    fn block_like_statements_need_no_semicolon() {
+        assert_eq!(
+            block_of("{ if c { a(); } while x { } loop { break; } { } y }"),
+            "{(if c {(call a);}) (while x {}) (loop {break;}) {} y}"
+        );
+        assert_eq!(
+            block_of("{ if c { 1 } else { 2 }; 3 }"),
+            "{(if c {1} {2}); 3}"
+        );
+    }
+
+    #[test]
+    fn block_like_statement_ends_at_its_closing_brace() {
+        // As in Rust, `- 1` is a new expression, not a subtraction.
+        assert_eq!(
+            block_of("{ if c { 1 } else { 2 } - 1 }"),
+            "{(if c {1} {2}) (- 1)}"
+        );
+    }
+
+    #[test]
+    fn let_statements() {
+        assert_eq!(
+            block_of("{ let x = 1; let mut y: i64 = x; let u: () = (); }"),
+            "{(let x 1); (let mut y: i64 x); (let u: () ());}"
+        );
+    }
+
+    #[test]
+    fn stray_semicolons_are_ignored() {
+        assert_eq!(block_of("{ ; 1; ; }"), "{1;}");
+    }
+
+    #[test]
+    fn error_on_two_expressions_without_semicolon() {
+        let err = parse_err("fn f() { 1 2 }");
+        assert_eq!(err.message, "expected `;`, found `2`");
+        assert_eq!(err.span, Span::new(10, 10));
+    }
+
+    #[test]
+    fn error_on_parenthesized_if_without_semicolon() {
+        // Only a statement that *starts* with `if` may omit the `;`.
+        let err = parse_err("fn f() { (if c { 1 } else { 2 }) x }");
+        assert_eq!(err.message, "expected `;`, found `x`");
+    }
+
+    // ---- Items --------------------------------------------------------
+
+    #[test]
+    fn function_declaration() {
+        let program = parse_ok("fn add(a: i64, b: i64) -> i64 { a + b }");
+        let Item::Fn(decl) = &program.items[0] else {
+            panic!("expected a function");
+        };
+        assert_eq!(decl.name.text, "add");
+        assert_eq!(decl.name.span, Span::new(3, 6));
+        assert_eq!(decl.params.len(), 2);
+        assert_eq!(decl.params[1].name.text, "b");
+        assert_eq!(decl.params[1].ty.kind, TypeKind::Named("i64".to_string()));
+        assert_eq!(decl.params[1].span, Span::new(15, 21));
+        let ret_ty = decl.ret_ty.as_ref().unwrap();
+        assert_eq!(ret_ty.kind, TypeKind::Named("i64".to_string()));
+        assert_eq!(decl.span, Span::new(0, 39));
+    }
+
+    #[test]
+    fn function_without_return_type_or_params() {
+        let program = parse_ok("fn main() {}");
+        let Item::Fn(decl) = &program.items[0] else {
+            panic!("expected a function");
+        };
+        assert!(decl.params.is_empty());
+        assert!(decl.ret_ty.is_none());
+    }
+
+    #[test]
+    fn unit_return_type_and_trailing_comma_in_params() {
+        let program = parse_ok("fn f(a: bool,) -> () {}");
+        let Item::Fn(decl) = &program.items[0] else {
+            panic!("expected a function");
+        };
+        assert_eq!(decl.params.len(), 1);
+        assert_eq!(decl.ret_ty.as_ref().unwrap().kind, TypeKind::Unit);
+    }
+
+    #[test]
+    fn struct_declaration() {
+        let program = parse_ok("struct Point { x: i64, y: i64, }\nstruct Empty {}");
+        assert_eq!(program.items.len(), 2);
+        let Item::Struct(decl) = &program.items[0] else {
+            panic!("expected a struct");
+        };
+        assert_eq!(decl.name.text, "Point");
+        assert_eq!(decl.fields.len(), 2);
+        assert_eq!(decl.fields[1].name.text, "y");
+        assert_eq!(decl.span, Span::new(0, 32));
+    }
+
+    #[test]
+    fn empty_program() {
+        let program = parse_ok("// nothing here\n");
+        assert!(program.items.is_empty());
+    }
+
+    #[test]
+    fn error_on_item_inside_function() {
+        let err = parse_err("fn f() { fn g() {} }");
+        assert!(err.message.contains("not allowed inside functions"));
+        assert_eq!(err.span, Span::new(9, 11));
+
+        let err = parse_err("fn f() { struct S {} }");
+        assert!(err.message.starts_with("`struct` items are not allowed"));
+    }
+
+    #[test]
+    fn error_on_statement_at_top_level() {
+        let err = parse_err("let x = 1;");
+        assert_eq!(err.message, "expected `fn` or `struct`, found `let`");
+        assert_eq!(err.span, Span::new(0, 3));
+    }
+
+    #[test]
+    fn error_on_keyword_as_name() {
+        let err = parse_err("fn loop() {}");
+        assert_eq!(err.message, "expected function name, found `loop`");
+    }
+
+    #[test]
+    fn error_on_method_call() {
+        let err = parse_expr_err("p.len()");
+        assert_eq!(err.message, "method calls are not supported");
+        assert_eq!(err.span, Span::new(2, 5));
+    }
+
+    #[test]
+    fn error_on_calling_a_non_name() {
+        let err = parse_expr_err("(1 + 2)(3)");
+        assert_eq!(err.message, "only named functions can be called");
+    }
+
+    // ---- Error messages and spans -------------------------------------
+
+    #[test]
+    fn error_on_missing_semicolon_points_after_previous_token() {
+        let source = "fn main() {\n    let x = 1\n    let y = 2;\n}";
+        let err = parse_err(source);
+        assert_eq!(err.message, "expected `;`, found `let`");
+        // Just after the `1`, where the `;` belongs.
+        assert_eq!(err.span, Span::new(25, 25));
+        assert!(err.render("m.rs", source).contains(" --> m.rs:2:14\n"));
+    }
+
+    #[test]
+    fn error_on_missing_close_paren_in_call() {
+        let err = parse_err("fn main() { f(1, 2; }");
+        assert_eq!(err.message, "expected `,` or `)`, found `;`");
+        assert_eq!(err.span, Span::new(18, 19));
+    }
+
+    #[test]
+    fn error_on_missing_close_paren_in_grouping() {
+        let err = parse_err("fn main() { (1 + 2; }");
+        assert_eq!(err.message, "expected `)`, found `;`");
+        assert_eq!(err.span, Span::new(18, 19));
+    }
+
+    #[test]
+    fn error_on_eof_inside_block() {
+        let err = parse_err("fn main() {\n    let x = 1;\n");
+        assert_eq!(err.message, "expected `}`, found end of file");
+        // Just after the last real token, the `;`.
+        assert_eq!(err.span, Span::new(26, 26));
+    }
+
+    #[test]
+    fn error_on_eof_in_expression() {
+        let err = parse_err("fn main() { 1 +");
+        assert_eq!(err.message, "expected expression, found end of file");
+        assert_eq!(err.span, Span::new(15, 15));
+    }
+
+    #[test]
+    fn error_on_eof_after_fn_keyword() {
+        let err = parse_err("fn");
+        assert_eq!(err.message, "expected function name, found end of file");
+        assert_eq!(err.span, Span::new(2, 2));
+    }
+
+    #[test]
+    fn error_on_missing_block_after_if_condition() {
+        let err = parse_err("fn f() { if c 1 }");
+        assert_eq!(err.message, "expected `{`, found `1`");
+        assert_eq!(err.span, Span::new(14, 15));
+    }
+
+    #[test]
+    fn error_on_else_without_block() {
+        let err = parse_err("fn f() { if c { } else 1 }");
+        assert_eq!(err.message, "expected `{` or `if`, found `1`");
+    }
+
+    #[test]
+    fn error_on_let_without_initializer() {
+        let err = parse_err("fn f() { let x; }");
+        assert_eq!(err.message, "expected `=`, found `;`");
+    }
+
+    #[test]
+    fn error_on_missing_type() {
+        let err = parse_err("fn f(a: ) {}");
+        assert_eq!(err.message, "expected type, found `)`");
+    }
+
+    // ---- Examples -----------------------------------------------------
+
+    #[test]
+    fn example_programs_parse() {
+        let examples = [
+            ("fib.rs", include_str!("../examples/fib.rs"), 2),
+            ("factorial.rs", include_str!("../examples/factorial.rs"), 2),
+            ("point.rs", include_str!("../examples/point.rs"), 3),
+        ];
+        for (name, source, item_count) in examples {
+            let program = parse_ok(source);
+            assert_eq!(program.items.len(), item_count, "in {name}");
+        }
+    }
+}
