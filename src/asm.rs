@@ -4,7 +4,8 @@
 //!
 //! Only the instructions and operand shapes the code generator uses are
 //! modelled. Every instruction works on 64-bit values (`movq`, `addq`...),
-//! except `set<cc>`, which writes `%al`, and `movzbq`, which widens it.
+//! except `set<cc>`, which writes `%al`, `movzbq`, which widens it, and
+//! `movb`, which stores one byte (the runtime's `print` uses it).
 
 use std::fmt;
 
@@ -28,6 +29,8 @@ pub enum Reg {
     R15,
     /// The low byte of %rax, written by `set<cc>`.
     Al,
+    /// The low byte of %rdx.
+    Dl,
 }
 
 impl Reg {
@@ -50,6 +53,7 @@ impl Reg {
             Reg::R14 => "%r14",
             Reg::R15 => "%r15",
             Reg::Al => "%al",
+            Reg::Dl => "%dl",
         }
     }
 }
@@ -88,7 +92,11 @@ impl Operand {
 
 /// Are `a` and `b` the same register, or parts of one?
 fn same_register(a: Reg, b: Reg) -> bool {
-    let widen = |reg: Reg| if reg == Reg::Al { Reg::Rax } else { reg };
+    let widen = |reg: Reg| match reg {
+        Reg::Al => Reg::Rax,
+        Reg::Dl => Reg::Rdx,
+        other => other,
+    };
     widen(a) == widen(b)
 }
 
@@ -167,6 +175,10 @@ pub enum Inst {
     /// Sign-extends %rax into %rdx:%rax.
     Cqo,
     Idiv(Operand),
+    /// Unsigned division of %rdx:%rax.
+    Div(Operand),
+    /// `movb`: stores the low byte of a register, or an immediate byte.
+    Movb(Operand, Operand),
     Cmp(Operand, Operand),
     Test(Operand, Operand),
     Setcc(Cond, Reg),
@@ -205,6 +217,8 @@ impl Inst {
             Inst::Neg(op) => format!("negq {op}"),
             Inst::Cqo => "cqo".to_string(),
             Inst::Idiv(op) => format!("idivq {op}"),
+            Inst::Div(op) => format!("divq {op}"),
+            Inst::Movb(src, dst) => format!("movb {src}, {dst}"),
             Inst::Cmp(src, dst) => format!("cmpq {src}, {dst}"),
             Inst::Test(src, dst) => format!("testq {src}, {dst}"),
             Inst::Setcc(cond, reg) => format!("set{} {}", cond.suffix(), reg.name()),
@@ -271,7 +285,12 @@ fn emit_line(out: &mut String, line: &Line) {
     match &line.comment {
         None => out.push_str(&text),
         Some((comment, Gap::Column)) => {
-            out.push_str(&format!("{text:<COMMENT_COLUMN$}# {comment}"));
+            // An instruction too long for the column still gets a space.
+            if text.len() < COMMENT_COLUMN {
+                out.push_str(&format!("{text:<COMMENT_COLUMN$}# {comment}"));
+            } else {
+                out.push_str(&format!("{text} # {comment}"));
+            }
         }
         Some((comment, Gap::Spaces(spaces))) => {
             out.push_str(&text);

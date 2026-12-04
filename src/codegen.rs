@@ -128,9 +128,41 @@ fn generate_with(
         return_label: String::new(),
         loops: Vec::new(),
         used_panics: Vec::new(),
+        used_routines: Vec::new(),
     };
     codegen.program()?;
     Ok(asm::emit(&codegen.out))
+}
+
+/// A runtime routine that generated code calls, other than `_fe.panic`.
+/// Each one is emitted only if the program uses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Routine {
+    /// `_fe.print_i64(value: %rdi)`
+    PrintI64,
+    /// `_fe.print_bool(value: %rdi)`, with `value` 0 or 1.
+    PrintBool,
+}
+
+impl Routine {
+    /// The routine for `print(x)`, by the type of `x`. An `x` of type `!`
+    /// never gets to the call; it uses `PrintI64`.
+    pub fn print_for(ty: Ty) -> Routine {
+        if ty == Ty::Bool {
+            Routine::PrintBool
+        } else {
+            Routine::PrintI64
+        }
+    }
+
+    /// The assembly symbol. The `.` keeps it apart from the `_fe_<name>`
+    /// of every function in the program.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Routine::PrintI64 => "_fe.print_i64",
+            Routine::PrintBool => "_fe.print_bool",
+        }
+    }
 }
 
 /// A runtime panic the program may raise. Each one used gets a message in
@@ -366,6 +398,8 @@ struct Codegen<'a> {
 
     /// Panics referenced anywhere in the program.
     used_panics: Vec<Panic>,
+    /// Runtime routines called anywhere in the program.
+    used_routines: Vec<Routine>,
 }
 
 /// `%reg` as an operand.
@@ -528,6 +562,7 @@ impl<'a> Codegen<'a> {
         }
 
         self.panic_stubs();
+        self.routines();
         self.rodata();
         // Mark the stack as non-executable; without this, ld warns.
         self.emit(Inst::Blank);
@@ -654,6 +689,158 @@ impl<'a> Codegen<'a> {
                 ".ascii \"{}\"",
                 escape(panic.message())
             )));
+        }
+        if self.used_routines.contains(&Routine::PrintBool) {
+            self.emit_label(".L.rt.true");
+            self.emit(Inst::Directive(".ascii \"true\\n\"".to_string()));
+            self.emit_label(".L.rt.false");
+            self.emit(Inst::Directive(".ascii \"false\\n\"".to_string()));
+        }
+    }
+
+    /// The runtime routines the program uses, in a fixed order.
+    fn routines(&mut self) {
+        if self.used_routines.contains(&Routine::PrintI64) {
+            self.print_i64();
+        }
+        if self.used_routines.contains(&Routine::PrintBool) {
+            self.print_bool();
+        }
+    }
+
+    /// `_fe.print_i64(value: %rdi)`: writes `value` in decimal and a
+    /// newline to stdout.
+    ///
+    /// The digits come out of repeated division by 10 last digit first, so
+    /// they are written into a buffer on the stack from its end backwards.
+    /// The longest output, `-9223372036854775808` and the newline, is 21
+    /// bytes; the buffer has 32, which keeps %rsp aligned.
+    ///
+    /// The division works on the magnitude, as an unsigned number. Negating
+    /// a negative value gives its magnitude, with one exception: i64::MIN
+    /// has no positive i64 counterpart, and `negq` leaves it unchanged.
+    /// But its bits, 0x8000000000000000, read as unsigned, are 2^63: its
+    /// magnitude after all. So the unsigned `divq` gets every value right,
+    /// i64::MIN included, where `idivq` would not. Zero needs no special
+    /// case either: the loop runs at least once, and writes its one digit.
+    ///
+    /// Uses only caller-saved registers, as any function may.
+    fn print_i64(&mut self) {
+        let label = ".L.rt.print_i64";
+        self.emit(Inst::Heading(
+            "_fe.print_i64(value: %rdi): print value in decimal and a newline.".to_string(),
+        ));
+        self.emit_label("_fe.print_i64");
+        self.emit(Inst::Push(reg(Reg::Rbp)));
+        self.emit(Inst::Mov(reg(Reg::Rsp), reg(Reg::Rbp)));
+        self.check_routine_alignment();
+        self.emit_with(
+            Inst::Sub(imm(32), reg(Reg::Rsp)),
+            "the buffer: -32(%rbp) up to %rbp",
+        );
+        self.emit_with(
+            Inst::Lea(rbp(-1), Reg::Rsi),
+            "%rsi: the next byte to write, moving down",
+        );
+        self.emit_with(
+            Inst::Movb(imm(10), Operand::mem(Reg::Rsi, 0)),
+            "'\\n', last",
+        );
+        self.emit_with(
+            Inst::Mov(reg(Reg::Rdi), reg(Reg::Rax)),
+            "%rax: the magnitude",
+        );
+        self.emit(Inst::Cmp(imm(0), reg(Reg::Rax)));
+        self.emit(Inst::Jcc(Cond::Ge, format!("{label}.digits")));
+        self.emit_with(
+            Inst::Neg(reg(Reg::Rax)),
+            "i64::MIN stays 0x8000000000000000: 2^63 unsigned",
+        );
+        self.emit_label(&format!("{label}.digits"));
+        self.emit(Inst::Mov(imm(10), reg(Reg::Rcx)));
+        self.emit_label(&format!("{label}.next_digit"));
+        self.emit_with(
+            Inst::Xor(reg(Reg::Rdx), reg(Reg::Rdx)),
+            "divide %rdx:%rax, unsigned",
+        );
+        self.emit_with(
+            Inst::Div(reg(Reg::Rcx)),
+            "%rax = %rax / 10, %rdx = %rax % 10",
+        );
+        self.emit_with(Inst::Add(imm(48), reg(Reg::Rdx)), "the digit's ASCII code");
+        self.emit(Inst::Sub(imm(1), reg(Reg::Rsi)));
+        self.emit(Inst::Movb(reg(Reg::Dl), Operand::mem(Reg::Rsi, 0)));
+        self.emit(Inst::Test(reg(Reg::Rax), reg(Reg::Rax)));
+        self.emit_with(
+            Inst::Jcc(Cond::Nz, format!("{label}.next_digit")),
+            "until no digits are left",
+        );
+        self.emit(Inst::Cmp(imm(0), reg(Reg::Rdi)));
+        self.emit(Inst::Jcc(Cond::Ge, format!("{label}.write")));
+        self.emit(Inst::Sub(imm(1), reg(Reg::Rsi)));
+        self.emit_with(Inst::Movb(imm(45), Operand::mem(Reg::Rsi, 0)), "'-'");
+        self.emit_label(&format!("{label}.write"));
+        self.emit_with(
+            Inst::Mov(reg(Reg::Rbp), reg(Reg::Rdx)),
+            "length: %rbp - %rsi",
+        );
+        self.emit(Inst::Sub(reg(Reg::Rsi), reg(Reg::Rdx)));
+        self.emit_with(
+            Inst::Mov(imm(1), reg(Reg::Rax)),
+            "syscall: write(1, %rsi, %rdx)",
+        );
+        self.emit_with(Inst::Mov(imm(1), reg(Reg::Rdi)), "fd 1: stdout");
+        self.emit(Inst::Syscall);
+        self.emit(Inst::Mov(reg(Reg::Rbp), reg(Reg::Rsp)));
+        self.emit(Inst::Pop(reg(Reg::Rbp)));
+        self.emit(Inst::Ret);
+        self.emit(Inst::Blank);
+    }
+
+    /// `_fe.print_bool(value: %rdi)`: writes `true` or `false` and a
+    /// newline to stdout. The texts are in `.rodata`.
+    fn print_bool(&mut self) {
+        self.emit(Inst::Heading(
+            "_fe.print_bool(value: %rdi, 0 or 1): print true or false and a newline.".to_string(),
+        ));
+        self.emit_label("_fe.print_bool");
+        self.emit(Inst::Push(reg(Reg::Rbp)));
+        self.emit(Inst::Mov(reg(Reg::Rsp), reg(Reg::Rbp)));
+        self.check_routine_alignment();
+        self.emit(Inst::Test(reg(Reg::Rdi), reg(Reg::Rdi)));
+        self.emit(Inst::Jcc(Cond::Z, ".L.rt.print_bool.false".to_string()));
+        self.emit(Inst::Lea(
+            Operand::RipLabel(".L.rt.true".to_string()),
+            Reg::Rsi,
+        ));
+        self.emit_with(Inst::Mov(imm(5), reg(Reg::Rdx)), "\"true\\n\"");
+        self.emit(Inst::Jmp(".L.rt.print_bool.write".to_string()));
+        self.emit_label(".L.rt.print_bool.false");
+        self.emit(Inst::Lea(
+            Operand::RipLabel(".L.rt.false".to_string()),
+            Reg::Rsi,
+        ));
+        self.emit_with(Inst::Mov(imm(6), reg(Reg::Rdx)), "\"false\\n\"");
+        self.emit_label(".L.rt.print_bool.write");
+        self.emit_with(
+            Inst::Mov(imm(1), reg(Reg::Rax)),
+            "syscall: write(1, %rsi, %rdx)",
+        );
+        self.emit_with(Inst::Mov(imm(1), reg(Reg::Rdi)), "fd 1: stdout");
+        self.emit(Inst::Syscall);
+        self.emit(Inst::Pop(reg(Reg::Rbp)));
+        self.emit(Inst::Ret);
+        self.emit(Inst::Blank);
+    }
+
+    /// With `--debug-checks`, a routine checks the stack alignment of its
+    /// caller like every function does: after `push %rbp`, %rsp must be a
+    /// multiple of 16. Nothing in a routine needs it, but a caller that
+    /// misaligns calls to routines would misalign calls to functions too.
+    fn check_routine_alignment(&mut self) {
+        if self.options.debug_checks {
+            self.emit(Inst::Test(imm(15), reg(Reg::Rsp)));
+            self.emit_panic_jump(Cond::Nz, Panic::MisalignedStack);
         }
     }
 
@@ -852,7 +1039,10 @@ impl<'a> Codegen<'a> {
     fn expr(&mut self, expr: &Expr) -> Result<(), CompileError> {
         match &expr.kind {
             ExprKind::IntLit(value) => self.load_immediate(*value),
-            ExprKind::Print(_) => unimplemented!("print in the stack machine"),
+            ExprKind::Print(arg) => {
+                self.expr(arg)?;
+                self.call_routine(Routine::print_for(arg.ty));
+            }
             ExprKind::BoolLit(value) => {
                 let bit = if *value { 1 } else { 0 };
                 self.emit(Inst::Mov(imm(bit), reg(Reg::Rax)));
@@ -1284,6 +1474,26 @@ impl<'a> Codegen<'a> {
             self.depth -= dropped;
         }
         Ok(())
+    }
+
+    /// Calls a runtime routine with the value in %rax as its argument,
+    /// keeping the stack aligned for the call like `call` does.
+    fn call_routine(&mut self, routine: Routine) {
+        if !self.used_routines.contains(&routine) {
+            self.used_routines.push(routine);
+        }
+        self.emit(Inst::Mov(reg(Reg::Rax), reg(Reg::Rdi)));
+        let padding = self.depth % 2 == 1;
+        if padding {
+            self.emit_with(
+                Inst::Sub(imm(8), reg(Reg::Rsp)),
+                "align the stack for the call",
+            );
+        }
+        self.emit(Inst::Call(routine.symbol().to_string()));
+        if padding {
+            self.emit(Inst::Add(imm(8), reg(Reg::Rsp)));
+        }
     }
 
     fn binary(&mut self, op: BinaryOp, lhs: &Expr, rhs: &Expr) -> Result<(), CompileError> {
