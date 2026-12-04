@@ -339,11 +339,14 @@ impl<'a> Codegen<'a> {
         // address.
         for (index, param) in def.params.iter().enumerate() {
             let slot = self.slot(*param);
+            let name = &def.locals[param.0].name;
             if index < ARG_REGISTERS.len() {
-                self.emit(&format!("movq {}, {slot}", ARG_REGISTERS[index]));
+                let store = format!("movq {}, {slot}", ARG_REGISTERS[index]);
+                self.emit(&format!("{store:<27}# parameter {name}"));
             } else {
                 let offset = 16 + 8 * (index - ARG_REGISTERS.len());
-                self.emit(&format!("movq {offset}(%rbp), %rax"));
+                let load = format!("movq {offset}(%rbp), %rax");
+                self.emit(&format!("{load:<27}# parameter {name}"));
                 self.emit(&format!("movq %rax, {slot}"));
             }
         }
