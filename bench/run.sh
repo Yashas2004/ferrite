@@ -13,7 +13,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 expected_status=203
-levels=(-O0 -O1)
+levels=(-O0 -O1 -O2)
 
 # Counts the instructions of _fe_fib in an assembly file: the lines from
 # its label to the blank line that ends it, minus comments, labels and

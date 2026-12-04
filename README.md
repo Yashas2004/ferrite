@@ -7,13 +7,14 @@ The goal is a small, readable compiler with every stage written by hand: a lexer
 
 ## Status
 
-**Phases 1 to 6 are done:** the lexer, parser, type checker, code generation for the whole subset (structs included), and an optimizer behind `-O`.
+**Phases 1 to 6 and 7a are done:** the lexer, parser, type checker, code generation for the whole subset (structs included), an optimizer behind `-O`, and a second middle end behind `-O2`: three-address code on a control-flow graph, with a naive backend.
 
 Building programs needs x86-64 Linux and GNU binutils (`as` and `ld`).
 
 ```sh
 cargo run -- examples/fib.rs --run      # build, run, print "exit status: 55", exit with 55
 cargo run -- examples/fib.rs -O --run   # the same, optimized (-O and -O1 are the same; -O0 is the default)
+cargo run -- examples/fib.rs -O2 --run  # the same, through three-address code
 cargo run -- examples/fib.rs -o fib     # build the executable ./fib
 cargo run -- examples/fib.rs -S         # write the assembly to examples/fib.s
 cargo run -- examples/fib.rs -S -o x.s  # write the assembly to x.s
@@ -22,6 +23,8 @@ cargo run -- examples/fib.rs --tokens   # print the token stream
 cargo run -- examples/fib.rs --ast      # print the syntax tree
 cargo run -- examples/fib.rs --hir      # print the type-checked tree
 cargo run -- examples/rect.rs --layout  # print the memory layout of every struct
+cargo run -- examples/fib.rs --tac      # print the three-address code after the -O2 passes
+cargo run -- examples/fib.rs --cfg-dot | dot -Tsvg > fib.svg   # draw each function's CFG
 cargo test                              # unit, CLI and end-to-end tests
 ```
 
@@ -301,7 +304,47 @@ _fe_fib:
 
 Code generation builds instructions as data (`asm.rs`: `Inst`, `Operand`, `Cond`), one list per function, and prints them at the end. This is what lets the peephole pass inspect them.
 
-The end-to-end tests run every program in `tests/run/` and every example at both `-O0` and `-O1`, with `--debug-checks`. The exit status and panic message must match the expectation and be identical at both levels.
+The end-to-end tests run every program in `tests/run/` and every example at `-O0`, `-O1` and `-O2`, with `--debug-checks`. The exit status and panic message must match the expectation and be identical at every level, and the expected warnings must be printed at `-O1` and `-O2` (and none at `-O0`).
+
+## Three-address code (`-O2`)
+
+`-O2` replaces the stack machine with a second pipeline: the HIR is constant-folded as at `-O1`, lowered to three-address code (TAC), cleaned up and folded again on its control-flow graph, and turned into assembly by a deliberately naive backend.
+
+**The IR** (`tac.rs`). A function is a list of basic blocks. Each block holds straight-line instructions and ends with exactly one terminator: `jump`, `branch a < b then bbX else bbY`, `return`, or `unreachable`. Values are *vregs*, each holding one 8-byte scalar (an `i64`, a `bool` as 0 or 1, or an address), and *slots*, frame regions that hold every struct local, parameter and temporary. The instructions are `copy`, binary and unary operations, 8-byte `load` and `store` at an address plus an offset, `&slot`, `copy N bytes`, `call` (with an optional result and an optional `sret` pointer for a struct result), and `panic`, which never falls through. The IR is not SSA: a `let mut` local is one vreg, assigned at every assignment, and an `if`'s branches each assign its result vreg. SSA would be the natural next step for dataflow optimizations.
+
+**Lowering** (`lower.rs`) keeps every evaluation-order guarantee of the stack machine. Struct literal fields are evaluated in source order and stored at their declared offsets. A struct argument is copied as soon as it is evaluated, and a scalar read of a `let mut` local is snapshotted into a temp when a later operand assigns that local, so `a + { a = 5; 1 }` still reads the old `a`. An assignment evaluates its value before its place. `&&` and `||` are branches, so the right side runs only when needed. Division and remainder checks are explicit branches to blocks ending in `panic`, with Rust's messages; a literal divisor other than 0 and -1 needs none. `loop`, `while`, `break` and `return` are real edges; every `return` copies its value to one result vreg and jumps to the single exit block, which copies a struct result through the `sret` pointer. An expression of type `!` ends its block, and any code after it goes into a new block with no predecessors.
+
+**CFG passes** (`cfg.rs`). Predecessors, successors and reverse postorder, then a cleanup repeated until nothing changes: unreachable blocks are removed (and the rest renumbered in reverse postorder), a branch whose two targets are the same becomes a jump, jumps through empty jump-only blocks are threaded, and a block is merged into its only predecessor when that predecessor's only successor is it. Constant folding then evaluates binary operations on two immediates and turns a branch on two immediates into a jump, followed by another cleanup. As in the HIR folder, a division that would panic is never folded, but warned about; a division both folders see is warned about once. In debug builds a validator runs after lowering and after every pass: exactly one terminator per block, jump targets that exist, nothing after a `panic`, and every vreg read defined somewhere.
+
+**The backend** (`tac_codegen.rs`) is a baseline, not an optimizer: every vreg gets its own 8-byte home in the frame, and every slot its own region. Each instruction loads its operands into scratch registers, operates, and stores the result home. The frame size is computed once and `%rsp` never moves after the prologue: arguments past the sixth are written to an outgoing-argument area at the bottom of the frame. The calling convention is the stack machine's, so the runtime and `_start` are shared. The output goes through the same peephole pass as `-O1`, and `--debug-checks` works as at the other levels.
+
+`--tac` prints the TAC after all passes, one block per paragraph, with each block's predecessors in a comment. `--cfg-dot` prints one Graphviz digraph per function: boxes holding the TAC, and edges labelled `then` and `else`. Both run the `-O2` middle end whatever the `-O` level:
+
+```text
+$ ferrite examples/fib.rs --tac
+fn fib(n)
+
+bb0:  # entry
+  branch n < 2 then bb1 else bb2
+
+bb1:  # preds: bb0
+  t1 = n
+  jump bb3
+
+bb2:  # preds: bb0
+  t2 = n - 1
+  t3 = call fib(t2)
+  t4 = n - 2
+  t5 = call fib(t4)
+  t6 = t3 + t5
+  t1 = t6
+  jump bb3
+
+bb3:  # preds: bb1, bb2
+  ret = t1
+  return ret
+...
+```
 
 ### Benchmark
 
@@ -309,23 +352,32 @@ The end-to-end tests run every program in `tests/run/` and every example at both
 
 ```text
 == -O0
-run 1: 0.790 s
-run 2: 1.062 s
-run 3: 0.890 s
-run 4: 0.827 s
-run 5: 1.010 s
+run 1: 0.692 s
+run 2: 0.683 s
+run 3: 0.698 s
+run 4: 0.668 s
+run 5: 0.755 s
 == -O1
-run 1: 0.936 s
-run 2: 0.828 s
-run 3: 0.893 s
-run 4: 0.820 s
-run 5: 0.871 s
+run 1: 0.635 s
+run 2: 0.640 s
+run 3: 0.587 s
+run 4: 0.578 s
+run 5: 0.652 s
+== -O2
+run 1: 0.647 s
+run 2: 0.721 s
+run 3: 0.594 s
+run 4: 0.639 s
+run 5: 0.654 s
 == instructions in _fe_fib
 -O0: 44
 -O1: 29
+-O2: 36
 ```
 
 The function shrinks by a third, from 44 to 29 instructions, but runs only 5 to 10% faster: the averages over several runs differ by about that much, and single runs vary by up to 20% under WSL. The gain is small because what the optimizer removed is cheap for the CPU: register shuffles, `set`/`movzbq` and a `test`, which execute in parallel with the work that matters. Each call still pays for the same stack traffic: argument push and reload, frame setup, and spilling `n` to its slot and reloading it. Calls dominate this benchmark. Register allocation and a cheaper calling sequence would be the next step. They are not part of `-O1`.
+
+**`-O2` is no faster than `-O1` yet.** Its medians land within a few percent of `-O1`'s, sometimes above and sometimes below, which is inside the noise. Its `fib` has 36 instructions: it uses no pushes, but every value makes a round trip through its frame home, and the frame is 64 bytes instead of 16. The point of `-O2` so far is the IR, which later phases (register allocation, SSA-based optimizations) can build on; the naive backend is the correctness baseline they will be compared against.
 
 `fib` at both levels, without comments:
 
@@ -397,21 +449,25 @@ src/
   types.rs        Ty, the semantic types
   hir.rs          the typed tree: resolved locals, functions, fields and structs
   typeck.rs       name resolution and type checking (AST -> HIR), with its unit tests
-  fold.rs         -O1: constant folding on the HIR
+  fold.rs         -O1 and -O2: constant folding on the HIR
   hir_printer.rs  the tree printed by --hir
   layout.rs       struct sizes and field offsets, and the --layout output
   asm.rs          the instruction IR (Inst, Operand) and the AT&T emitter
   codegen.rs      HIR -> instructions, including the runtime
-  peephole.rs     -O1: small rewrites of each function's instructions
+  peephole.rs     -O1 and -O2: small rewrites of each function's instructions
+  tac.rs          -O2: the three-address code IR and its printer (--tac)
+  lower.rs        -O2: HIR -> TAC
+  cfg.rs          -O2: CFG analysis, cleanup, TAC constant folding, the validator, --cfg-dot
+  tac_codegen.rs  -O2: the naive backend, TAC -> instructions
   driver.rs       runs `as` and `ld`, and runs the compiled program
 tests/
   cli.rs          tests of the binary's options and output (snapshots, errors, -S, -o, --run)
-  end_to_end.rs   compiles and runs every program in tests/run/ at -O0 and -O1 and checks its exit status
+  end_to_end.rs   compiles and runs every program in tests/run/ at -O0, -O1 and -O2 and checks its exit status
   run/            programs whose first line states their expected exit status or panic
   fixtures/       programs that must fail to compile, and the expected --hir output
 bench/
   fib40.rs        fib(40), the benchmark
-  run.sh          builds it at -O0 and -O1, times it, counts fib's instructions
+  run.sh          builds it at -O0, -O1 and -O2, times it, counts fib's instructions
 examples/
   fib.rs          recursive Fibonacci
   factorial.rs    factorial with a while loop
@@ -429,4 +485,6 @@ examples/
 4. **Code generation for scalars** (done). A stack machine over the HIR, the System V calling convention including stack arguments, runtime panics for division, a no-libc runtime, the `-S`, `-o` and `--run` options, and an end-to-end test suite.
 5. **Structs** (done). Memory layout with `--layout`, per-function frames with temps, struct literals evaluated in source order, field access, copies on `let`, assignment and argument passing, and struct returns through a hidden pointer.
 6. **Optimizer** (done). An instruction IR, `-O1` with constant folding, immediate and memory operands, compare-and-branch fusion and a peephole pass, `--debug-checks` with frame poisoning, differential end-to-end tests at `-O0` and `-O1`, and a benchmark.
-7. **Tooling.** Better diagnostics and error recovery.
+7. **Three-address code** (phase 7a, done). A TAC IR on basic blocks, lowering from the HIR that keeps every evaluation-order guarantee, CFG cleanup and constant folding passes with a validator, a naive backend behind `-O2`, `--tac` and `--cfg-dot`, and end-to-end tests at all three levels.
+8. **Register allocation and SSA** (phase 7b). Make `-O2` faster than `-O1`.
+9. **Tooling.** Better diagnostics and error recovery.
