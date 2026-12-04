@@ -4,6 +4,19 @@
 //! per grammar rule. Expressions use Pratt parsing (binding powers); see
 //! `parse_expr_bp`.
 //!
+//! Operator precedence, from lowest to highest:
+//!
+//! ```text
+//! =                     right-associative
+//! ||                    left-associative
+//! &&                    left-associative
+//! == != < <= > >=       non-associative: `a < b < c` is an error
+//! + -                   left-associative
+//! * / %                 left-associative
+//! - !    (unary)        prefix
+//! f(...)  .field        postfix
+//! ```
+//!
 //! Grammar, informally:
 //!
 //! ```text
@@ -25,11 +38,86 @@
 //!
 //! The parser stops at the first error.
 
-use crate::ast::{Block, ElseBranch, Expr, ExprKind, Field, FnDecl, Item, Name, Param, Program};
-use crate::ast::{Stmt, StmtKind, StructDecl, Type, TypeKind};
+use crate::ast::{BinaryOp, Block, ElseBranch, Expr, ExprKind, Field, FnDecl, Item, Name, Param};
+use crate::ast::{Program, Stmt, StmtKind, StructDecl, Type, TypeKind, UnaryOp};
 use crate::error::CompileError;
 use crate::span::Span;
-use crate::token::{Token, TokenKind};
+use crate::token::{MAX_INT_LITERAL, Token, TokenKind};
+
+// Binding powers for Pratt parsing. Each infix operator has a left and a
+// right binding power. While parsing with a minimum power `min_bp`, an
+// operator is only taken if its left power is at least `min_bp`; its
+// right-hand side is then parsed with `min_bp` set to the right power.
+//
+// Left power < right power makes an operator left-associative: in
+// `a - b - c`, the right side of the first `-` is parsed with min_bp 10, so
+// it stops before the second `-` (left power 9). Right power < left power
+// makes it right-associative, as for `=`.
+const ASSIGN_BP: (u8, u8) = (2, 1);
+const OR_BP: (u8, u8) = (3, 4);
+const AND_BP: (u8, u8) = (5, 6);
+const COMPARISON_BP: (u8, u8) = (7, 8);
+const ADDITIVE_BP: (u8, u8) = (9, 10);
+const MULTIPLICATIVE_BP: (u8, u8) = (11, 12);
+/// Right binding power of the prefix operators `-` and `!`.
+const PREFIX_BP: u8 = 13;
+/// Left binding power of the postfix operators: calls and field access.
+const POSTFIX_BP: u8 = 14;
+
+/// An operator that can appear between two expressions.
+#[derive(Clone, Copy)]
+enum InfixOp {
+    Assign,
+    Binary(BinaryOp),
+}
+
+impl InfixOp {
+    fn from_token(kind: &TokenKind) -> Option<InfixOp> {
+        let op = match kind {
+            TokenKind::Eq => return Some(InfixOp::Assign),
+            TokenKind::OrOr => BinaryOp::Or,
+            TokenKind::AndAnd => BinaryOp::And,
+            TokenKind::EqEq => BinaryOp::Eq,
+            TokenKind::NotEq => BinaryOp::Ne,
+            TokenKind::Lt => BinaryOp::Lt,
+            TokenKind::Le => BinaryOp::Le,
+            TokenKind::Gt => BinaryOp::Gt,
+            TokenKind::Ge => BinaryOp::Ge,
+            TokenKind::Plus => BinaryOp::Add,
+            TokenKind::Minus => BinaryOp::Sub,
+            TokenKind::Star => BinaryOp::Mul,
+            TokenKind::Slash => BinaryOp::Div,
+            TokenKind::Percent => BinaryOp::Rem,
+            _ => return None,
+        };
+        Some(InfixOp::Binary(op))
+    }
+
+    fn binding_power(self) -> (u8, u8) {
+        match self {
+            InfixOp::Assign => ASSIGN_BP,
+            InfixOp::Binary(op) => match op {
+                BinaryOp::Or => OR_BP,
+                BinaryOp::And => AND_BP,
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge => COMPARISON_BP,
+                BinaryOp::Add | BinaryOp::Sub => ADDITIVE_BP,
+                BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => MULTIPLICATIVE_BP,
+            },
+        }
+    }
+
+    fn is_comparison(self) -> bool {
+        match self {
+            InfixOp::Assign => false,
+            InfixOp::Binary(op) => op.is_comparison(),
+        }
+    }
+}
 
 /// Parses a whole program. `tokens` must end with `Eof`, as the lexer's
 /// output always does.
@@ -393,7 +481,166 @@ impl<'t> Parser<'t> {
     // ---- Expressions --------------------------------------------------
 
     fn parse_expr(&mut self) -> Result<Expr, CompileError> {
-        self.parse_primary()
+        self.parse_expr_bp(0)
+    }
+
+    /// Pratt parser: parses an expression whose operators all bind at
+    /// least as tightly as `min_bp`. See the binding power constants at the
+    /// top of this file.
+    fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_prefix()?;
+        // Set when `lhs` was just built from a comparison at this level,
+        // to reject chains like `a < b < c`.
+        let mut lhs_is_comparison = false;
+
+        loop {
+            let next = self.peek_kind();
+
+            if *next == TokenKind::LParen || *next == TokenKind::Dot {
+                if POSTFIX_BP < min_bp {
+                    break;
+                }
+                lhs = self.parse_postfix(lhs)?;
+                lhs_is_comparison = false;
+                continue;
+            }
+
+            let op = match InfixOp::from_token(next) {
+                Some(op) => op,
+                None => break,
+            };
+            let (left_bp, right_bp) = op.binding_power();
+            if left_bp < min_bp {
+                break;
+            }
+
+            if lhs_is_comparison && op.is_comparison() {
+                return Err(CompileError::new(
+                    "comparison operators cannot be chained; \
+                     use `&&` to combine them, e.g. `a < b && b < c`",
+                    self.peek().span,
+                ));
+            }
+            if let InfixOp::Assign = op {
+                if !is_assignable(&lhs) {
+                    return Err(CompileError::new(
+                        "invalid left-hand side of assignment",
+                        lhs.span,
+                    ));
+                }
+            }
+
+            self.advance(); // the operator
+            let rhs = self.parse_expr_bp(right_bp)?;
+            let span = Span::new(lhs.span.start, rhs.span.end);
+            let kind = match op {
+                InfixOp::Assign => ExprKind::Assign {
+                    target: Box::new(lhs),
+                    value: Box::new(rhs),
+                },
+                InfixOp::Binary(binary_op) => ExprKind::Binary {
+                    op: binary_op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+            };
+            lhs = expr(kind, span);
+            lhs_is_comparison = op.is_comparison();
+        }
+
+        Ok(lhs)
+    }
+
+    /// Parses a prefix operator and its operand, or else a primary
+    /// expression.
+    fn parse_prefix(&mut self) -> Result<Expr, CompileError> {
+        let op = match self.peek_kind() {
+            TokenKind::Minus => UnaryOp::Neg,
+            TokenKind::Bang => UnaryOp::Not,
+            _ => return self.parse_primary(),
+        };
+        let op_token = self.advance();
+
+        if op == UnaryOp::Neg {
+            if let Some(min) = self.try_fold_i64_min(op_token) {
+                return Ok(min);
+            }
+        }
+
+        let operand = self.parse_expr_bp(PREFIX_BP)?;
+        let span = Span::new(op_token.span.start, operand.span.end);
+        let kind = ExprKind::Unary {
+            op,
+            expr: Box::new(operand),
+        };
+        Ok(expr(kind, span))
+    }
+
+    /// `9223372036854775808` (2^63) does not fit in an i64, but
+    /// `-9223372036854775808` does: it is `i64::MIN`. Right after a unary
+    /// minus, if the operand is exactly that literal, fold the two into a
+    /// single `i64::MIN` literal.
+    ///
+    /// The literal must be the minus's whole operand. In
+    /// `-9223372036854775808.x` the operand is `9223372036854775808.x`, so
+    /// we don't fold, and the literal is then reported as out of range.
+    fn try_fold_i64_min(&mut self, minus: &Token) -> Option<Expr> {
+        let is_two_to_the_63 = match self.peek_kind() {
+            TokenKind::Int(value) => *value == MAX_INT_LITERAL,
+            _ => false,
+        };
+        if !is_two_to_the_63 {
+            return None;
+        }
+        let followed_by_postfix = match self.peek_nth(1).kind {
+            TokenKind::LParen | TokenKind::Dot => true,
+            _ => false,
+        };
+        if followed_by_postfix {
+            return None;
+        }
+        let literal = self.advance();
+        let span = Span::new(minus.span.start, literal.span.end);
+        Some(expr(ExprKind::IntLit(i64::MIN), span))
+    }
+
+    /// Parses one postfix operator applied to `base`: a call `(args)` or a
+    /// field access `.name`.
+    fn parse_postfix(&mut self, base: Expr) -> Result<Expr, CompileError> {
+        if self.eat(&TokenKind::Dot).is_some() {
+            let field = self.expect_name("field name")?;
+            let span = Span::new(base.span.start, field.span.end);
+            let kind = ExprKind::Field {
+                base: Box::new(base),
+                field,
+            };
+            return Ok(expr(kind, span));
+        }
+
+        // Only named functions can be called: `f(x)`, not `(f)(x)` or a
+        // method call `p.len()`.
+        let callee = match base.kind {
+            ExprKind::Ident(text) => Name {
+                text,
+                span: base.span,
+            },
+            ExprKind::Field { field, .. } => {
+                return Err(CompileError::new(
+                    "method calls are not supported",
+                    field.span,
+                ));
+            }
+            _ => {
+                return Err(CompileError::new(
+                    "only named functions can be called",
+                    base.span,
+                ));
+            }
+        };
+        self.expect(&TokenKind::LParen)?;
+        let (args, close) = self.parse_comma_separated(&TokenKind::RParen, Self::parse_expr)?;
+        let span = Span::new(callee.span.start, close.span.end);
+        Ok(expr(ExprKind::Call { callee, args }, span))
     }
 
     /// Parses an expression that needs no operators: literals, names,
@@ -527,6 +774,19 @@ impl<'t> Parser<'t> {
 
 fn expr(kind: ExprKind, span: Span) -> Expr {
     Expr { kind, span }
+}
+
+/// Can this expression be assigned to? Only a variable or a chain of field
+/// accesses rooted at a variable: `x`, `p.x`, `a.b.c`.
+fn is_assignable(target: &Expr) -> bool {
+    let mut current = target;
+    loop {
+        match &current.kind {
+            ExprKind::Ident(_) => return true,
+            ExprKind::Field { base, .. } => current = base,
+            _ => return false,
+        }
+    }
 }
 
 /// Does this token start a block-like expression?
