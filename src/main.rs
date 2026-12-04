@@ -121,7 +121,25 @@ struct Args {
     codegen: codegen::Options,
 }
 
+// From the C library, which std links anyway: sets the action for a
+// signal. `handler` 0 is SIG_DFL.
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+/// SIGPIPE, on Linux.
+const SIGPIPE: i32 = 13;
+
 fn main() -> ExitCode {
+    // Rust ignores SIGPIPE, so printing to a closed pipe is an error, and
+    // `println!` panics on it: `ferrite f.rs --tokens | head` would end in
+    // a panic message. With the default action restored, ferrite exits
+    // quietly when the reader goes away, like other command-line tools.
+    // SAFETY: setting a signal's action to SIG_DFL, before any thread
+    // starts, has no preconditions.
+    unsafe {
+        signal(SIGPIPE, 0);
+    }
     let args = match parse_args() {
         Ok(args) => args,
         Err(code) => return code,

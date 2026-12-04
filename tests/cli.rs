@@ -1,6 +1,6 @@
 //! End-to-end tests that run the `ferrite` binary.
 
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn ferrite(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrite"))
@@ -559,4 +559,20 @@ fn help_lists_every_option() {
     for group in ["Compile:", "Inspect", "Optimize:", "Debug:"] {
         assert!(help.contains(group), "--help has no {group} group");
     }
+}
+
+#[test]
+fn a_closed_pipe_ends_output_quietly() {
+    // `ferrite f.rs --tokens | head -1`: the reader goes away after one
+    // line, and ferrite must stop without a panic message.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrite"))
+        .args(["examples/rect.rs", "--tokens"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(stderr(&output), "");
 }
