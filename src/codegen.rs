@@ -8,8 +8,13 @@
 //!   to the code after it.
 //! - Temporaries are pushed on the machine stack. `depth` counts the 8-byte
 //!   pushes made since the prologue, so stack alignment is always known.
-//! - Every local (parameters included) has an 8-byte slot in the frame at
-//!   `-8*(id+1)(%rbp)`.
+//! - Every local (parameters included) has its own slot in the frame, as
+//!   big as its type: 8 bytes for `i64` and `bool`, the struct's size for a
+//!   struct, nothing for `()`. Slots are never shared, even between locals
+//!   whose scopes don't overlap.
+//! - The frame also holds "temps": one per struct literal, per call that
+//!   returns a struct, and per struct-typed call argument. They are assigned
+//!   by a pre-pass over the function (see `FrameBuilder`).
 //!
 //! Frame layout of a function, addresses growing upwards:
 //!
@@ -18,20 +23,22 @@
 //!   16(%rbp)   7th argument          /  than 6 parameters
 //!    8(%rbp)   return address
 //!    0(%rbp)   caller's %rbp
-//!   -8(%rbp)   local 0 (first parameter)
-//!  -16(%rbp)   local 1
-//!      ...     (rounded up to 16 bytes)
-//!              temporaries pushed while evaluating expressions
+//!   -8(%rbp)   first local (the first parameter)
+//!      ...     the other locals, then the temps (rounded up to 16 bytes)
+//!              values pushed while evaluating expressions
 //! ```
 //!
 //! Symbols: a ferrite function `f` becomes `_fe_f`. Runtime routines
 //! contain a `.`, which no identifier can, so they never clash with user
 //! functions: `_fe.panic`. The program's entry point is `_start`.
 
+use std::collections::HashMap;
+
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::error::CompileError;
 use crate::hir::StmtKind;
 use crate::hir::{Block, ElseBranch, Expr, ExprKind, FnDef, FnId, LocalId, Program, Stmt};
+use crate::layout::Layouts;
 use crate::span::{LineIndex, Span};
 use crate::types::Ty;
 
@@ -51,12 +58,13 @@ pub fn generate(program: &Program, source: &str, options: Options) -> Result<Str
     let mut codegen = Codegen {
         program,
         struct_names: program.struct_names(),
+        layouts: Layouts::compute(program),
         index: LineIndex::new(source),
         options,
         out: String::new(),
         next_label: 0,
         depth: 0,
-        locals_of: None,
+        frame: Frame::default(),
         return_label: String::new(),
         loops: Vec::new(),
         used_panics: Vec::new(),
@@ -110,9 +118,160 @@ struct LoopLabels {
     depth: usize,
 }
 
+/// Where everything in a function's frame lives. Offsets are relative to
+/// `%rbp` and point at the lowest address of the slot.
+#[derive(Default)]
+struct Frame {
+    /// The slot of each local, indexed by `LocalId`.
+    locals: Vec<i64>,
+    /// Temps holding the value of a struct literal or of a call returning a
+    /// struct, keyed by that expression.
+    value_temps: HashMap<*const Expr, i64>,
+    /// Temps holding the copy of a struct-typed call argument, keyed by the
+    /// argument expression. (An argument that is itself a struct literal has
+    /// both kinds of temp, which is why there are two maps.)
+    arg_temps: HashMap<*const Expr, i64>,
+    /// Total size, a multiple of 16.
+    size: usize,
+    /// `(offset, size, description)` of every slot, for a comment in the
+    /// output.
+    description: Vec<(i64, usize, String)>,
+}
+
+/// Lays out a function's frame: the locals first, then the temps found by
+/// walking the body.
+///
+/// Every temp gets its own slot, never reused within the function, even
+/// when two temps are never live at the same time. This keeps reasoning
+/// about aliasing trivial. Sharing slots between temps with disjoint
+/// lifetimes would shrink frames; that is a possible future optimization.
+struct FrameBuilder<'b> {
+    layouts: &'b Layouts,
+    struct_names: &'b [String],
+    index: &'b LineIndex<'b>,
+    frame: Frame,
+    /// Bytes allocated so far.
+    used: usize,
+}
+
+impl FrameBuilder<'_> {
+    /// Reserves `size` bytes and returns their offset from %rbp.
+    fn allocate(&mut self, size: usize, description: String) -> i64 {
+        self.used += size;
+        let offset = -(self.used as i64);
+        self.frame.description.push((offset, size, description));
+        offset
+    }
+
+    fn position(&self, span: Span) -> String {
+        let (line, column) = self.index.line_col(span.start);
+        format!("{line}:{column}")
+    }
+
+    fn describe_ty(&self, ty: Ty) -> String {
+        let name = ty.display(self.struct_names).to_string();
+        match ty {
+            Ty::Struct(_) => format!("{name} ({} bytes)", self.layouts.size_of(ty)),
+            _ => name,
+        }
+    }
+
+    fn block(&mut self, block: &Block) {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                StmtKind::Let { init, .. } => self.expr(init),
+                StmtKind::Expr { expr, .. } => self.expr(expr),
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.expr(tail);
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::IntLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::UnitLit
+            | ExprKind::Local(_)
+            | ExprKind::Break => {}
+            ExprKind::Unary { expr: operand, .. } => self.expr(operand),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            ExprKind::Assign { target, value } => {
+                self.expr(target);
+                self.expr(value);
+            }
+            ExprKind::Call { args, .. } => {
+                for arg in args {
+                    self.expr(arg);
+                    if let Ty::Struct(_) = arg.ty {
+                        let description = format!(
+                            "argument copy: {} at {}",
+                            self.describe_ty(arg.ty),
+                            self.position(arg.span)
+                        );
+                        let offset = self.allocate(self.layouts.size_of(arg.ty), description);
+                        self.frame.arg_temps.insert(arg as *const Expr, offset);
+                    }
+                }
+                if let Ty::Struct(_) = expr.ty {
+                    let description = format!(
+                        "call result: {} at {}",
+                        self.describe_ty(expr.ty),
+                        self.position(expr.span)
+                    );
+                    let offset = self.allocate(self.layouts.size_of(expr.ty), description);
+                    self.frame.value_temps.insert(expr as *const Expr, offset);
+                }
+            }
+            ExprKind::Field { base, .. } => self.expr(base),
+            ExprKind::StructLit { fields, .. } => {
+                for field in fields {
+                    self.expr(field);
+                }
+                let description = format!(
+                    "literal: {} at {}",
+                    self.describe_ty(expr.ty),
+                    self.position(expr.span)
+                );
+                let offset = self.allocate(self.layouts.size_of(expr.ty), description);
+                self.frame.value_temps.insert(expr as *const Expr, offset);
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                self.expr(cond);
+                self.block(then_block);
+                match else_branch {
+                    Some(ElseBranch::Block(block)) => self.block(block),
+                    Some(ElseBranch::If(else_if)) => self.expr(else_if),
+                    None => {}
+                }
+            }
+            ExprKind::While { cond, body } => {
+                self.expr(cond);
+                self.block(body);
+            }
+            ExprKind::Loop { body } => self.block(body),
+            ExprKind::Return(value) => {
+                if let Some(value) = value {
+                    self.expr(value);
+                }
+            }
+            ExprKind::Block(block) => self.block(block),
+        }
+    }
+}
+
 struct Codegen<'a> {
     program: &'a Program,
     struct_names: Vec<String>,
+    layouts: Layouts,
     index: LineIndex<'a>,
     options: Options,
     out: String,
@@ -122,8 +281,8 @@ struct Codegen<'a> {
     // State for the function being generated.
     /// Number of 8-byte values pushed since the prologue.
     depth: usize,
-    /// The function whose locals are in scope.
-    locals_of: Option<&'a FnDef>,
+    /// The frame of the function being generated.
+    frame: Frame,
     /// The label of the function's epilogue, where `return` jumps.
     return_label: String,
     /// Enclosing loops, innermost last.
@@ -181,9 +340,40 @@ impl<'a> Codegen<'a> {
         self.depth -= 1;
     }
 
-    /// The frame slot of a local: `-8*(id+1)(%rbp)`.
+    /// The frame slot of a local, as an operand: `-24(%rbp)`.
     fn slot(&self, id: LocalId) -> String {
-        format!("{}(%rbp)", -8 * (id.0 as i64 + 1))
+        format!("{}(%rbp)", self.frame.locals[id.0])
+    }
+
+    /// Does a value of this type take no space? True for `()` and `!`, and
+    /// for empty structs. Such values are never stored or loaded.
+    fn is_zero_sized(&self, ty: Ty) -> bool {
+        self.layouts.size_of(ty) == 0
+    }
+
+    /// Lays out the frame of `def`: its locals in `LocalId` order, then
+    /// the temps.
+    fn build_frame(&self, def: &FnDef) -> Frame {
+        let mut builder = FrameBuilder {
+            layouts: &self.layouts,
+            struct_names: &self.struct_names,
+            index: &self.index,
+            frame: Frame::default(),
+            used: 0,
+        };
+        for (index, local) in def.locals.iter().enumerate() {
+            let kind = if index < def.params.len() {
+                "parameter"
+            } else {
+                "local"
+            };
+            let description = format!("{kind} {}: {}", local.name, builder.describe_ty(local.ty));
+            let offset = builder.allocate(self.layouts.size_of(local.ty), description);
+            builder.frame.locals.push(offset);
+        }
+        builder.block(&def.body);
+        builder.frame.size = round_up_to_16(builder.used);
+        builder.frame
     }
 
     /// Jumps to the stub of `panic`, recording that it is used.
@@ -312,7 +502,7 @@ impl<'a> Codegen<'a> {
         }
 
         self.depth = 0;
-        self.locals_of = Some(def);
+        self.frame = self.build_frame(def);
         self.loops.clear();
         self.return_label = format!(".L.return.{}", def.name);
 
@@ -323,7 +513,16 @@ impl<'a> Codegen<'a> {
         // Prologue. After `push %rbp`, %rsp is 16-byte aligned (the caller
         // aligned it before `call`, which pushed 8 bytes, and so did we),
         // and the frame size is a multiple of 16.
-        let frame_size = round_up_to_16(8 * def.locals.len());
+        let frame_size = self.frame.size;
+        self.emit(&format!("# frame: {frame_size} bytes"));
+        let description = self.frame.description.clone();
+        for (offset, size, what) in description {
+            if size == 0 {
+                self.emit(&format!("#   -     {what} (no space)"));
+            } else {
+                self.emit(&format!("#   {offset:<5} {what}"));
+            }
+        }
         self.emit("pushq %rbp");
         self.emit("movq %rsp, %rbp");
         if frame_size > 0 {
@@ -340,6 +539,9 @@ impl<'a> Codegen<'a> {
         for (index, param) in def.params.iter().enumerate() {
             let slot = self.slot(*param);
             let name = &def.locals[param.0].name;
+            if self.is_zero_sized(def.locals[param.0].ty) {
+                continue;
+            }
             if index < ARG_REGISTERS.len() {
                 let store = format!("movq {}, {slot}", ARG_REGISTERS[index]);
                 self.emit(&format!("{store:<27}# parameter {name}"));
@@ -398,8 +600,10 @@ impl<'a> Codegen<'a> {
         match &stmt.kind {
             StmtKind::Let { local, init } => {
                 self.expr(init)?;
-                let slot = self.slot(*local);
-                self.emit(&format!("movq %rax, {slot}"));
+                if !self.is_zero_sized(init.ty) {
+                    let slot = self.slot(*local);
+                    self.emit(&format!("movq %rax, {slot}"));
+                }
             }
             StmtKind::Expr { expr, .. } => self.expr(expr)?,
         }
@@ -421,8 +625,10 @@ impl<'a> Codegen<'a> {
             }
             ExprKind::UnitLit => {}
             ExprKind::Local(id) => {
-                let slot = self.slot(*id);
-                self.emit(&format!("movq {slot}, %rax"));
+                if !self.is_zero_sized(expr.ty) {
+                    let slot = self.slot(*id);
+                    self.emit(&format!("movq {slot}, %rax"));
+                }
             }
             ExprKind::Return(value) => {
                 if let Some(value) = value {
@@ -445,8 +651,10 @@ impl<'a> Codegen<'a> {
             ExprKind::Assign { target, value } => match &target.kind {
                 ExprKind::Local(id) => {
                     self.expr(value)?;
-                    let slot = self.slot(*id);
-                    self.emit(&format!("movq %rax, {slot}"));
+                    if !self.is_zero_sized(value.ty) {
+                        let slot = self.slot(*id);
+                        self.emit(&format!("movq %rax, {slot}"));
+                    }
                 }
                 // The only other target is a field, whose base is a struct.
                 _ => return Err(self.struct_error(target.span)),
