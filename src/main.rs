@@ -41,8 +41,9 @@ Inspection (each stops after its own phase):
   --layout            print the memory layout of every struct
 
 Debugging:
-  --check-stack-alignment
-                      make every function panic if %rsp is misaligned
+  --debug-checks      make every function panic if %rsp is misaligned on
+                      entry, and fill its frame with garbage before it
+                      returns (--check-stack-alignment is an alias)
 
 With no option, ferrite type-checks the file and reports whether it succeeded.";
 
@@ -100,7 +101,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--layout" => print_layout = true,
             "-S" => emit_assembly = true,
             "--run" => run = true,
-            "--check-stack-alignment" => codegen.check_stack_alignment = true,
+            "--debug-checks" | "--check-stack-alignment" => codegen.debug_checks = true,
             "-o" => match args.next() {
                 Some(value) => output = Some(PathBuf::from(value)),
                 None => return Err(usage_error("`-o` needs a path")),

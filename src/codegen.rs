@@ -50,12 +50,19 @@ use crate::types::Ty;
 /// Options that change the generated code.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
-    /// Check at the entry of every function that `%rsp` is 16-byte
-    /// aligned, and panic with "misaligned stack" otherwise. Nothing in the
-    /// generated code needs alignment (there is no libc and no SSE), so
-    /// this is the only way to make alignment bugs visible; the tests use
-    /// it.
-    pub check_stack_alignment: bool,
+    /// Extra runtime checks that make codegen bugs visible; the tests use
+    /// them.
+    ///
+    /// - At the entry of every function, check that `%rsp` is 16-byte
+    ///   aligned, and panic with "misaligned stack" otherwise. Nothing in
+    ///   the generated code needs alignment (there is no libc and no SSE),
+    ///   so this is the only way to see alignment bugs.
+    /// - Just before every function's epilogue, overwrite its whole frame
+    ///   with `0xDEADBEEFDEADBEEF`. Code that reads a dead frame (say, a
+    ///   caller reading a struct through an address into its callee's
+    ///   frame) then gets garbage instead of the value that happened to
+    ///   still be there.
+    pub debug_checks: bool,
 }
 
 /// Generates the assembly for a whole program.
@@ -529,7 +536,7 @@ impl<'a> Codegen<'a> {
         if frame_size > 0 {
             self.emit(&format!("subq ${frame_size}, %rsp"));
         }
-        if self.options.check_stack_alignment {
+        if self.options.debug_checks {
             self.emit("testq $15, %rsp");
             self.emit_panic_jump("jnz", Panic::MisalignedStack);
         }
@@ -603,11 +610,31 @@ impl<'a> Codegen<'a> {
             self.copy(size, "%rax", 0, "%rdx", 0, "the caller's result temp");
             self.emit("movq %rdx, %rax");
         }
+        if self.options.debug_checks {
+            self.poison_frame();
+        }
         self.emit("movq %rbp, %rsp");
         self.emit("popq %rbp");
         self.emit("ret");
         self.out.push('\n');
         Ok(())
+    }
+
+    /// Overwrites every word of the frame with a recognizable garbage
+    /// value (see `Options::debug_checks`). Uses only %r11, so the return
+    /// value in %rax survives.
+    fn poison_frame(&mut self) {
+        let size = self.frame.size;
+        if size == 0 {
+            return;
+        }
+        self.emit(&format!("# poison the frame: {size} bytes"));
+        self.emit(&format!("movabsq ${POISON}, %r11"));
+        let mut offset = 8;
+        while offset <= size {
+            self.emit(&format!("movq %r11, -{offset}(%rbp)"));
+            offset += 8;
+        }
     }
 
     /// `fn name(a: i64, b: bool) -> i64`, for a comment above the function.
@@ -1085,6 +1112,9 @@ impl<'a> Codegen<'a> {
 /// System V integer argument registers, in order.
 const ARG_REGISTERS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
 
+/// What `--debug-checks` fills dead frames with.
+const POISON: &str = "0xdeadbeefdeadbeef";
+
 const PANIC_PREFIX: &str = "thread 'main' panicked: ";
 
 fn round_up_to_16(bytes: usize) -> usize {
@@ -1186,6 +1216,30 @@ mod tests {
         let out = asm("fn add(a: i64, b: bool) -> i64 {\n    a\n}\nfn main() {}");
         assert!(out.contains("# fn add(a: i64, b: bool) -> i64\n"));
         assert!(out.contains("    # 2:5: a\n"));
+    }
+
+    #[test]
+    fn debug_checks_poison_the_whole_frame() {
+        let source = "fn main() -> i64 { let a = 1; let b = 2; let c = 3; a }";
+        let tokens = tokenize(source).unwrap();
+        let hir = check_program(&parse_program(&tokens).unwrap()).unwrap();
+        let options = Options { debug_checks: true };
+        let out = generate(&hir, source, options).unwrap();
+        // 3 locals: a 32-byte frame, poisoned word by word after the body.
+        let expected = "\
+    # poison the frame: 32 bytes
+    movabsq $0xdeadbeefdeadbeef, %r11
+    movq %r11, -8(%rbp)
+    movq %r11, -16(%rbp)
+    movq %r11, -24(%rbp)
+    movq %r11, -32(%rbp)
+    movq %rbp, %rsp
+";
+        assert!(out.contains(expected), "{out}");
+        assert!(out.contains("testq $15, %rsp\n"));
+        // Without the option, neither check is emitted.
+        assert!(!asm(source).contains("0xdeadbeef"));
+        assert!(!asm(source).contains("testq $15"));
     }
 
     #[test]

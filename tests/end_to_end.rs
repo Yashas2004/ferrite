@@ -11,7 +11,8 @@
 //!
 //! `expect: N` means exit status N. `expect-panic: MSG` means exit status
 //! 101 with `thread 'main' panicked: MSG` on stderr. Programs are compiled
-//! with `--check-stack-alignment`, so a misaligned call fails loudly.
+//! with `--debug-checks`, so a misaligned call or a read from a dead frame
+//! fails loudly.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -166,7 +167,7 @@ fn compile(source: &Path, executable: &Path) -> Output {
         .arg(source)
         .arg("-o")
         .arg(executable)
-        .arg("--check-stack-alignment")
+        .arg("--debug-checks")
         .output()
         .expect("failed to run ferrite")
 }

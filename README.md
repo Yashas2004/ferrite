@@ -24,7 +24,7 @@ cargo run -- examples/rect.rs --layout  # print the memory layout of every struc
 cargo test                              # unit, CLI and end-to-end tests
 ```
 
-`--tokens`, `--ast`, `--hir` and `--layout` stop after their own phase, so they still work on files that fail later phases. `--check-stack-alignment` is a debugging flag: it makes every function panic if `%rsp` is not 16-byte aligned on entry. The end-to-end tests use it.
+`--tokens`, `--ast`, `--hir` and `--layout` stop after their own phase, so they still work on files that fail later phases. `--debug-checks` (alias: `--check-stack-alignment`) turns on two runtime checks that make code generation bugs visible. Every function panics if `%rsp` is not 16-byte aligned on entry. Just before its epilogue, every function also overwrites its whole frame with `0xDEADBEEFDEADBEEF`, so code that reads from a dead frame gets garbage instead of a stale value that happens to be right. The end-to-end tests use it.
 
 `--ast` prints one node per line, with each node's `[line:column]`. A child that plays a specific role in its parent is labelled with it:
 

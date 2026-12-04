@@ -1,6 +1,6 @@
 // expect: 42
 // Recursion 10000 calls deep, with and without stack arguments. Run with
-// --check-stack-alignment, any misaligned call panics.
+// --debug-checks, any misaligned call panics.
 
 fn sum_to(n: i64) -> i64 {
     if n == 0 {

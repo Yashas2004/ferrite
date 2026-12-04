@@ -1,7 +1,7 @@
 // expect: 42
 // A `break` while temporaries are pushed must drop them first. Two cases:
 // - One temporary (the left operand of `+`). A leak would leave %rsp
-//   misaligned, and --check-stack-alignment panics at the next call.
+//   misaligned, and --debug-checks panics at the next call.
 // - Two temporaries (the left operand and a first call argument). A leak
 //   keeps %rsp aligned, but leaking 16 bytes per `break` a million times
 //   overflows the 8 MiB stack and crashes.
