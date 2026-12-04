@@ -3,6 +3,7 @@
 //! Pipeline (phases marked "stub" are not implemented yet):
 //!   source -> lexer -> parser (stub) -> typeck (stub) -> codegen (stub) -> gcc
 
+mod ast;
 mod codegen;
 mod error;
 mod lexer;
