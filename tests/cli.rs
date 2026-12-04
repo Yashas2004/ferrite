@@ -19,11 +19,14 @@ fn stderr(output: &Output) -> String {
 }
 
 #[test]
-fn examples_parse() {
+fn examples_type_check() {
     let examples = [
         ("examples/fib.rs", "type-checked 2 items OK\n"),
         ("examples/factorial.rs", "type-checked 2 items OK\n"),
         ("examples/point.rs", "type-checked 3 items OK\n"),
+        ("examples/gcd.rs", "type-checked 2 items OK\n"),
+        ("examples/primes.rs", "type-checked 2 items OK\n"),
+        ("examples/rect.rs", "type-checked 7 items OK\n"),
     ];
     for (path, expected) in examples {
         let output = ferrite(&[path]);
@@ -96,4 +99,114 @@ fn missing_input_is_a_usage_error() {
     let output = ferrite(&[]);
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("usage: ferrite"));
+}
+
+/// Runs ferrite on a fixture that must fail, and returns its stderr.
+fn expect_failure(fixture: &str) -> String {
+    let path = format!("tests/fixtures/{fixture}");
+    let output = ferrite(&[&path]);
+    assert_eq!(output.status.code(), Some(1), "{fixture} should fail");
+    assert_eq!(stdout(&output), "", "{fixture}");
+    stderr(&output)
+}
+
+#[test]
+fn type_error_fixtures() {
+    // (fixture, first line of the error, location line)
+    let cases = [
+        (
+            "type_mismatch.rs",
+            "error: mismatched types: expected `i64`, found `bool`",
+            "7:12",
+        ),
+        (
+            "immutable_assign.rs",
+            "error: cannot assign twice to immutable variable `count`",
+            "3:5",
+        ),
+        (
+            "missing_field.rs",
+            "error: missing field `y` in initializer of `Point`",
+            "7:13",
+        ),
+        (
+            "break_outside_loop.rs",
+            "error: `break` outside of a loop",
+            "3:9",
+        ),
+        (
+            "recursive_struct.rs",
+            "error: recursive type `Node` has infinite size",
+            "3:5",
+        ),
+        (
+            "wrong_arity.rs",
+            "error: this function takes 2 arguments but 1 argument was supplied",
+            "6:5",
+        ),
+        ("no_main.rs", "error: `main` function not found", "3:2"),
+        (
+            "loop_with_break.rs",
+            "error: mismatched types: expected `i64`, found `()`",
+            "2:5",
+        ),
+    ];
+    for (fixture, message, location) in cases {
+        let rendered = expect_failure(fixture);
+        let mut lines = rendered.lines();
+        assert_eq!(lines.next(), Some(message), "{fixture}");
+        let expected_location = format!(" --> tests/fixtures/{fixture}:{location}");
+        assert_eq!(lines.next(), Some(expected_location.as_str()), "{fixture}");
+    }
+}
+
+#[test]
+fn type_mismatch_snapshot() {
+    let expected = "\
+error: mismatched types: expected `i64`, found `bool`
+ --> tests/fixtures/type_mismatch.rs:7:12
+  |
+7 |     double(ready)
+  |            ^^^^^
+  |
+note: parameter declared here
+ --> tests/fixtures/type_mismatch.rs:1:11
+  |
+1 | fn double(n: i64) -> i64 {
+  |           ------
+";
+    assert_eq!(expect_failure("type_mismatch.rs"), expected);
+}
+
+#[test]
+fn immutable_assign_snapshot() {
+    let expected = "\
+error: cannot assign twice to immutable variable `count`
+ --> tests/fixtures/immutable_assign.rs:3:5
+  |
+3 |     count = count + 1;
+  |     ^^^^^^^^^^^^^^^^^
+  |
+help: consider making this binding mutable: `mut count`
+ --> tests/fixtures/immutable_assign.rs:2:9
+  |
+2 |     let count = 0;
+  |         -----
+";
+    assert_eq!(expect_failure("immutable_assign.rs"), expected);
+}
+
+#[test]
+fn ast_flag_alone_does_not_type_check() {
+    let output = ferrite(&["tests/fixtures/type_mismatch.rs", "--ast"]);
+    assert!(output.status.success());
+    assert!(stdout(&output).starts_with("Program [1:1]\n"));
+}
+
+#[test]
+fn fib_hir_snapshot() {
+    let output = ferrite(&["examples/fib.rs", "--hir"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let expected = include_str!("fixtures/fib.hir");
+    assert_eq!(stdout(&output), expected);
 }

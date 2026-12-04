@@ -1,0 +1,9 @@
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn main() -> i64 {
+    let p = Point { x: 1 };
+    p.x
+}

@@ -215,8 +215,13 @@ fn duplicate_definition(name: &ast::Name, previous_span: Span) -> CompileError {
 /// `()`. Its return value becomes the process exit status; `()` means 0.
 fn check_main(decls: &Declarations, program: &ast::Program) -> Result<FnId, CompileError> {
     let Some(&id) = decls.fn_ids.get("main") else {
-        // There is nothing to point at, so point at the end of the file.
-        let end = program.span.end;
+        // There is nothing to point at, so point just after the last item,
+        // where a `main` could be added.
+        let end = match program.items.last() {
+            Some(ast::Item::Fn(decl)) => decl.span.end,
+            Some(ast::Item::Struct(decl)) => decl.span.end,
+            None => 0,
+        };
         return Err(
             CompileError::new("`main` function not found", Span::new(end, end))
                 .with_note("add `fn main() -> i64 { ... }`; its return value is the exit status"),
@@ -2087,6 +2092,9 @@ fn two(a: i64, b: bool) -> i64 { a }
             include_str!("../examples/fib.rs"),
             include_str!("../examples/factorial.rs"),
             include_str!("../examples/point.rs"),
+            include_str!("../examples/gcd.rs"),
+            include_str!("../examples/primes.rs"),
+            include_str!("../examples/rect.rs"),
         ];
         for source in examples {
             check_ok(source);
