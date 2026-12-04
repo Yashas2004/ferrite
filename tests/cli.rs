@@ -300,16 +300,11 @@ fn refuses_to_overwrite_the_source() {
 }
 
 #[test]
-fn codegen_errors_are_rendered() {
+fn struct_examples_run() {
     let output = ferrite(&["examples/point.rs", "--run"]);
-    assert_eq!(output.status.code(), Some(1));
-    let expected_start = "\
-error: structs are not supported by codegen yet (phase 5)
- --> examples/point.rs:9:1
-";
-    assert!(
-        stderr(&output).starts_with(expected_start),
-        "{}",
-        stderr(&output)
-    );
+    assert_eq!(stdout(&output), "exit status: 33\n");
+    assert_eq!(output.status.code(), Some(33));
+    let output = ferrite(&["examples/rect.rs", "--run"]);
+    assert_eq!(stdout(&output), "exit status: 60\n");
+    assert_eq!(output.status.code(), Some(60));
 }

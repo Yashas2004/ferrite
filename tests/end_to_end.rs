@@ -65,6 +65,8 @@ fn examples_run() {
         ("factorial.rs", 120),
         ("gcd.rs", 21),
         ("primes.rs", 25),
+        ("point.rs", 33),
+        ("rect.rs", 60),
     ];
     let mut failures = Vec::new();
     for (name, status) in examples {
@@ -74,22 +76,6 @@ fn examples_run() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
-}
-
-#[test]
-fn struct_examples_need_phase_5() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for name in ["point.rs", "rect.rs"] {
-        let path = root.join("examples").join(name);
-        let executable = executable_path(&path);
-        let output = compile(&path, &executable);
-        assert_eq!(output.status.code(), Some(1), "{name}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.starts_with("error: structs are not supported by codegen yet (phase 5)\n"),
-            "{name}: {stderr}"
-        );
-    }
 }
 
 fn file_name(path: &Path) -> String {

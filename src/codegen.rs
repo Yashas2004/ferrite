@@ -137,6 +137,9 @@ struct Frame {
     /// argument expression. (An argument that is itself a struct literal has
     /// both kinds of temp, which is why there are two maps.)
     arg_temps: HashMap<*const Expr, i64>,
+    /// For a function returning a struct, the slot saving the hidden
+    /// return pointer: where the caller wants the result written.
+    return_pointer: Option<i64>,
     /// Total size, a multiple of 16.
     size: usize,
     /// `(offset, size, description)` of every slot, for a comment in the
@@ -369,6 +372,10 @@ impl<'a> Codegen<'a> {
             frame: Frame::default(),
             used: 0,
         };
+        if let Ty::Struct(_) = def.ret_ty {
+            let offset = builder.allocate(8, "hidden return pointer".to_string());
+            builder.frame.return_pointer = Some(offset);
+        }
         for (index, local) in def.locals.iter().enumerate() {
             let kind = if index < def.params.len() {
                 "parameter"
@@ -394,11 +401,6 @@ impl<'a> Codegen<'a> {
 
     fn ty_name(&self, ty: Ty) -> String {
         ty.display(&self.struct_names).to_string()
-    }
-
-    /// The error for any struct-typed value, which phase 5 will support.
-    fn struct_error(&self, span: Span) -> CompileError {
-        CompileError::new("structs are not supported by codegen yet (phase 5)", span)
     }
 
     // ---- Program ------------------------------------------------------
@@ -499,11 +501,6 @@ impl<'a> Codegen<'a> {
     // ---- Functions ----------------------------------------------------
 
     fn function(&mut self, id: FnId, def: &'a FnDef) -> Result<(), CompileError> {
-        // Struct return values need phase 5.
-        if let Ty::Struct(_) = def.ret_ty {
-            return Err(self.struct_error(def.span));
-        }
-
         self.depth = 0;
         self.frame = self.build_frame(def);
         self.current_fn = id;
@@ -537,20 +534,33 @@ impl<'a> Codegen<'a> {
             self.emit_panic_jump("jnz", Panic::MisalignedStack);
         }
 
-        // Move the parameters into their slots: the first six arrive in
-        // registers, the rest on the caller's stack above the return
-        // address.
+        // A function returning a struct receives a hidden first argument
+        // in %rdi: the address to write its result to. Save it, since %rdi
+        // is overwritten by the first call the body makes.
+        let hidden = if let Some(offset) = self.frame.return_pointer {
+            let save = format!("movq %rdi, {offset}(%rbp)");
+            self.emit(&format!("{save:<27}# hidden return pointer"));
+            1
+        } else {
+            0
+        };
+
+        // Move the parameters into their slots: the first six argument
+        // words arrive in registers, the rest on the caller's stack above
+        // the return address. The hidden return pointer, if any, is word 0,
+        // which shifts every parameter one word later.
         //
         // A struct parameter arrives as the address of the caller's copy,
         // and is copied again into the parameter's own slot, so the callee
         // owns its value outright. The copy goes through %rax and %r11,
         // neither of which holds an argument, so the registers still to be
         // read are not disturbed.
-        for (index, param) in def.params.iter().enumerate() {
+        for (param_index, param) in def.params.iter().enumerate() {
             let local = &def.locals[param.0];
             if self.is_zero_sized(local.ty) {
                 continue;
             }
+            let index = param_index + hidden;
             let slot_offset = self.frame.locals[param.0];
             let incoming = if index < ARG_REGISTERS.len() {
                 ARG_REGISTERS[index].to_string()
@@ -580,6 +590,19 @@ impl<'a> Codegen<'a> {
         // %rsp from %rbp also drops any temporaries a `return` left behind.
         let return_label = self.return_label.clone();
         self.emit_label(&return_label);
+        if let Some(pointer) = self.frame.return_pointer {
+            // The value is a struct, so %rax holds its address. Copy it to
+            // where the caller asked, and return that address, as System V
+            // does for structs returned in memory. Both the end of the body
+            // and every `return` arrive here, so both copy. The source is in
+            // this frame (a local or temp) and the destination is the
+            // caller's temp, so they never overlap.
+            let load = format!("movq {pointer}(%rbp), %rdx");
+            self.emit(&format!("{load:<27}# hidden return pointer"));
+            let size = self.layouts.size_of(def.ret_ty);
+            self.copy(size, "%rax", 0, "%rdx", 0, "the caller's result temp");
+            self.emit("movq %rdx, %rax");
+        }
         self.emit("movq %rbp, %rsp");
         self.emit("popq %rbp");
         self.emit("ret");
@@ -668,7 +691,7 @@ impl<'a> Codegen<'a> {
             }
             ExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs)?,
             ExprKind::Assign { target, value } => self.assign(target, value)?,
-            ExprKind::Call { func, args } => self.call(*func, args)?,
+            ExprKind::Call { func, args } => self.call(expr, *func, args)?,
             ExprKind::If {
                 cond,
                 then_block,
@@ -890,15 +913,25 @@ impl<'a> Codegen<'a> {
     /// arguments 1 to 6 in %rdi, %rsi, %rdx, %rcx, %r8, %r9, the rest on
     /// the stack with the 7th at 0(%rsp), and %rsp 16-byte aligned at the
     /// `call`. The result comes back in %rax.
-    fn call(&mut self, func: FnId, args: &[Expr]) -> Result<(), CompileError> {
+    fn call(&mut self, call: &Expr, func: FnId, args: &[Expr]) -> Result<(), CompileError> {
         let name = self.program.fns[func.0].name.clone();
+
+        // 0. A function returning a struct takes a hidden first argument
+        //    word: the address of the temp to write its result to. It comes
+        //    back in %rax, which is then this call's value.
+        let mut hidden = 0;
         if let Ty::Struct(_) = self.program.fns[func.0].ret_ty {
-            return Err(self.struct_error(self.program.fns[func.0].span));
+            let temp = self.frame.value_temps[&(call as *const Expr)];
+            let lea = format!("leaq {temp}(%rbp), %rax");
+            self.emit(&format!("{lea:<27}# hidden return pointer"));
+            self.push_rax();
+            hidden = 1;
         }
-        let count = args.len();
+        // Argument words: the hidden pointer, if any, then the arguments.
+        let count = args.len() + hidden;
         let stack_args = count.saturating_sub(ARG_REGISTERS.len());
 
-        // 1. Evaluate the arguments left to right, pushing each. Argument i
+        // 1. Evaluate the arguments left to right, pushing each. Word i
         //    then sits at 8*(count-1-i)(%rsp).
         //
         //    A struct argument is passed as the address of a copy made right
@@ -925,7 +958,7 @@ impl<'a> Codegen<'a> {
         }
 
         // 3. Copy the stack arguments into place, last one first, so that
-        //    the 7th argument ends up at 0(%rsp). Each push moves %rsp, so
+        //    the 7th word ends up at 0(%rsp). Each push moves %rsp, so
         //    the offset of the original copy grows as we go.
         let mut pushed = 0;
         let mut index = count;
@@ -934,7 +967,7 @@ impl<'a> Codegen<'a> {
             let offset = 8 * (count - 1 - index) + 8 * padding + 8 * pushed;
             self.emit(&format!(
                 "pushq {offset}(%rsp)          # argument {}",
-                index + 1
+                index + 1 - hidden
             ));
             self.depth += 1;
             pushed += 1;
@@ -1156,14 +1189,26 @@ mod tests {
     }
 
     #[test]
-    fn structs_are_rejected_at_the_first_struct_value() {
-        let source = "struct P { x: i64 }\nfn f() -> P { P { x: 1 } }\nfn main() {}";
-        let err = compile(source).unwrap_err();
-        assert_eq!(
-            err.message,
-            "structs are not supported by codegen yet (phase 5)"
-        );
-        // The function returning a struct.
-        assert_eq!(err.span.start, 20);
+    fn struct_returns_take_a_hidden_pointer_in_rdi() {
+        let out = asm("struct P { x: i64, y: i64 }\n\
+             fn f(a: i64) -> P { P { x: a, y: 2 } }\n\
+             fn main() -> i64 { f(1).y }");
+        // The callee saves %rdi, and finds `a` one register later.
+        assert!(out.contains("movq %rdi, -8(%rbp)        # hidden return pointer\n"));
+        assert!(out.contains("movq %rsi, -16(%rbp)       # parameter a\n"));
+        // It copies the result through the pointer and returns it.
+        assert!(out.contains("movq -8(%rbp), %rdx        # hidden return pointer\n"));
+        assert!(out.contains("movq %rdx, %rax\n"));
+        // The caller passes its temp as the first word.
+        assert!(out.contains("leaq -16(%rbp), %rax       # hidden return pointer\n"));
+    }
+
+    #[test]
+    fn hidden_pointer_moves_the_sixth_argument_to_the_stack() {
+        let out = asm("struct P { x: i64 }\n\
+             fn f(a: i64, b: i64, c: i64, d: i64, e: i64, g: i64) -> P { P { x: g } }\n\
+             fn main() -> i64 { f(1, 2, 3, 4, 5, 6).x }");
+        assert!(out.contains("movq 16(%rbp), %rax        # parameter g\n"));
+        assert!(out.contains("# argument 6\n"));
     }
 }
