@@ -2,5 +2,8 @@
 name = "ferrite"
 version = "0.1.0"
 edition = "2024"
+# examples/ holds input programs for ferrite, not Cargo examples. They use
+# conventions rustc rejects (e.g. `fn main() -> i64`), so don't build them.
+autoexamples = false
 
 [dependencies]
