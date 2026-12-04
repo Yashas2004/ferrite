@@ -30,7 +30,8 @@
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::error::CompileError;
-use crate::hir::{Block, ElseBranch, Expr, ExprKind, FnDef, LocalId, Program, Stmt, StmtKind};
+use crate::hir::StmtKind;
+use crate::hir::{Block, ElseBranch, Expr, ExprKind, FnDef, FnId, LocalId, Program, Stmt};
 use crate::span::{LineIndex, Span};
 use crate::types::Ty;
 
@@ -430,9 +431,68 @@ impl<'a> Codegen<'a> {
                 // The only other target is a field, whose base is a struct.
                 _ => return Err(self.struct_error(target.span)),
             },
+            ExprKind::Call { func, args } => self.call(*func, args)?,
             _ => {
                 return Err(CompileError::new("not supported by codegen yet", expr.span));
             }
+        }
+        Ok(())
+    }
+
+    /// Calls a function, following the System V calling convention:
+    /// arguments 1 to 6 in %rdi, %rsi, %rdx, %rcx, %r8, %r9, the rest on
+    /// the stack with the 7th at 0(%rsp), and %rsp 16-byte aligned at the
+    /// `call`. The result comes back in %rax.
+    fn call(&mut self, func: FnId, args: &[Expr]) -> Result<(), CompileError> {
+        let name = self.program.fns[func.0].name.clone();
+        let count = args.len();
+        let stack_args = count.saturating_sub(ARG_REGISTERS.len());
+
+        // 1. Evaluate the arguments left to right, pushing each. Argument i
+        //    then sits at 8*(count-1-i)(%rsp).
+        for arg in args {
+            self.expr(arg)?;
+            self.push_rax();
+        }
+
+        // 2. Pad so that %rsp is 16-byte aligned at the `call`, counting
+        //    the stack arguments still to be pushed in step 3.
+        let padding = (self.depth + stack_args) % 2;
+        if padding == 1 {
+            self.emit("subq $8, %rsp              # align the stack for the call");
+            self.depth += 1;
+        }
+
+        // 3. Copy the stack arguments into place, last one first, so that
+        //    the 7th argument ends up at 0(%rsp). Each push moves %rsp, so
+        //    the offset of the original copy grows as we go.
+        let mut pushed = 0;
+        let mut index = count;
+        while index > ARG_REGISTERS.len() {
+            index -= 1;
+            let offset = 8 * (count - 1 - index) + 8 * padding + 8 * pushed;
+            self.emit(&format!(
+                "pushq {offset}(%rsp)          # argument {}",
+                index + 1
+            ));
+            self.depth += 1;
+            pushed += 1;
+        }
+
+        // 4. Load the register arguments from their pushed copies.
+        let in_registers = count.min(ARG_REGISTERS.len());
+        for index in 0..in_registers {
+            let offset = 8 * (count - 1 - index) + 8 * padding + 8 * stack_args;
+            self.emit(&format!("movq {offset}(%rsp), {}", ARG_REGISTERS[index]));
+        }
+
+        self.emit(&format!("call _fe_{name}"));
+
+        // 5. Drop the arguments, the padding and the stack-argument copies.
+        let dropped = count + padding + stack_args;
+        if dropped > 0 {
+            self.emit(&format!("addq ${}, %rsp", 8 * dropped));
+            self.depth -= dropped;
         }
         Ok(())
     }
