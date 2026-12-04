@@ -12,13 +12,14 @@
 //! `expect: N` means exit status N. `expect-panic: MSG` means exit status
 //! 101 with `thread 'main' panicked: MSG` on stderr.
 //!
-//! Every program is compiled and run twice, at `-O0` and `-O1`, and must
-//! meet its expectation at both, with identical exit statuses and panic
-//! messages: a differential test of the optimizer. Programs are compiled
+//! Every program is compiled and run three times, at `-O0`, `-O1` and
+//! `-O2`, and must meet its expectation at each, with identical exit
+//! statuses and panic messages: a differential test of the optimizers. Programs are compiled
 //! with `--debug-checks`, so a misaligned call or a read from a dead frame
 //! fails loudly.
 //!
-//! The next lines may state warnings that `-O1` must print, one per line:
+//! The next lines may state warnings that `-O1` and `-O2` must print, one
+//! per line:
 //!
 //! ```text
 //! // expect-warning: this operation will panic at runtime
@@ -36,7 +37,7 @@ use std::time::{Duration, Instant};
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Optimization levels every program is tested at.
-const LEVELS: [&str; 2] = ["-O0", "-O1"];
+const LEVELS: [&str; 3] = ["-O0", "-O1", "-O2"];
 
 enum Expectation {
     Status(i32),
@@ -139,7 +140,7 @@ fn parse_expectation(line: &str) -> Result<Expectation, String> {
 
 /// Compiles and runs the program at every level in `LEVELS`, checking
 /// each run against `expectation` and the runs against each other.
-/// `warnings` are the messages `-O1` must warn with.
+/// `warnings` are the messages `-O1` and `-O2` must warn with.
 fn check_expectation(
     path: &Path,
     expectation: &Expectation,
@@ -158,11 +159,15 @@ fn check_expectation(
             Err(message) => errors.push(format!("at {level}: {message}")),
         }
     }
-    if outcomes.len() == LEVELS.len() && outcomes[0] != outcomes[1] {
-        errors.push(format!(
-            "{} and {} differ: {:?} vs {:?}",
-            LEVELS[0], LEVELS[1], outcomes[0], outcomes[1]
-        ));
+    if outcomes.len() == LEVELS.len() {
+        for index in 1..LEVELS.len() {
+            if outcomes[index] != outcomes[0] {
+                errors.push(format!(
+                    "{} and {} differ: {:?} vs {:?}",
+                    LEVELS[0], LEVELS[index], outcomes[0], outcomes[index]
+                ));
+            }
+        }
     }
     if errors.is_empty() {
         Ok(())
@@ -184,8 +189,8 @@ fn compile_and_run(path: &Path, level: &str, warnings: &[String]) -> Result<Outc
     Ok(Outcome { status, stderr })
 }
 
-/// At -O1, the compiler must print exactly the expected warnings; at -O0,
-/// which doesn't fold, none.
+/// At -O1 and -O2, the compiler must print exactly the expected warnings;
+/// at -O0, which doesn't fold, none.
 fn check_warnings(stderr: &str, level: &str, expected: &[String]) -> Result<(), String> {
     let mut printed = Vec::new();
     for line in stderr.lines() {
@@ -193,7 +198,7 @@ fn check_warnings(stderr: &str, level: &str, expected: &[String]) -> Result<(), 
             printed.push(warning.to_string());
         }
     }
-    let wanted: &[String] = if level == "-O1" { expected } else { &[] };
+    let wanted: &[String] = if level == "-O0" { &[] } else { expected };
     if printed != wanted {
         return Err(format!(
             "expected warnings {wanted:?}, got {printed:?}\nstderr:\n{stderr}"
