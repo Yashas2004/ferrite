@@ -2,6 +2,9 @@
 name = "ferrite"
 version = "0.1.0"
 edition = "2024"
+description = "A compiler for a subset of Rust to x86-64 Linux executables, with no libc"
+license = "MIT"
+repository = "https://github.com/Yashas2004/ferrite"
 # examples/ holds input programs for ferrite, not Cargo examples. They use
 # conventions rustc rejects (e.g. `fn main() -> i64`), so don't build them.
 autoexamples = false
