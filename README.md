@@ -386,48 +386,23 @@ fn fib
 
 ### Benchmark
 
-`bench/run.sh` builds `bench/fib40.rs` (naive recursive `fib(40)`, about 331 million calls, exit status `fib(40) % 256` = 203) in four configurations. It times 5 runs of each with bash's `time`, then counts the instructions in `_fe_fib`, leaving out comments, labels and directives. On an Intel Core i5-13450HX under WSL2, the medians of three runs of the script, in seconds:
+`bench/run.sh` builds two benchmarks in four configurations, runs each 5 times pinned to one CPU (with `taskset`), and reports the median time and the instruction count of the hot function, leaving out comments, labels and directives:
 
-| Configuration | Run 1 | Run 2 | Run 3 | Instructions in `_fe_fib` |
+- `bench/fib40.rs`: naive recursive `fib(40)`, about 331 million calls. Exit status `fib(40) % 256` = 203.
+- `bench/primes.rs`: `count_primes(200000)` by trial division, about 7.2 million `%` operations in a loop nest with no calls, counted 20 times so that a run is long enough to time. Exit status `17984 % 256` = 64.
+
+On an Intel Core i5-13450HX under WSL2, the median of five runs of the script (each itself a median of 5), in seconds:
+
+| Configuration | `fib40` | Instructions in `_fe_fib` | `primes` | Instructions in `_fe_count_primes` |
 | --- | --- | --- | --- | --- |
-| `-O0` | 0.704 | 0.725 | 0.727 | 44 |
-| `-O1` | 0.648 | 0.703 | 0.623 | 29 |
-| `-O2` | **0.601** | **0.629** | **0.604** | 30 |
-| `-O2 --no-regalloc` | 0.650 | 0.658 | 0.702 | 30 |
+| `-O0` | 0.88 | 44 | 0.44 | 96 |
+| `-O1` | 0.72 | 29 | 0.47 | 54 |
+| `-O2` | **0.65** | 30 | **0.42** | 52 |
+| `-O2 --no-regalloc` | 0.72 | 30 | 0.46 | 59 |
 
-The first run in full:
+The script's medians still vary by 10 to 15% from one run of it to the next, so only differences larger than that mean anything.
 
-```text
-== -O0
-run 1: 0.704 s
-run 2: 0.709 s
-run 3: 0.876 s
-run 4: 0.659 s
-run 5: 0.655 s
-== -O1
-run 1: 0.601 s
-run 2: 0.648 s
-run 3: 0.632 s
-run 4: 0.650 s
-run 5: 0.685 s
-== -O2
-run 1: 0.587 s
-run 2: 0.579 s
-run 3: 0.603 s
-run 4: 0.601 s
-run 5: 0.652 s
-== -O2 --no-regalloc
-run 1: 0.650 s
-run 2: 0.668 s
-run 3: 0.672 s
-run 4: 0.642 s
-run 5: 0.616 s
-== instructions in _fe_fib
--O0: 44
--O1: 29
--O2: 30
--O2 --no-regalloc: 30
-```
+**`primes`** was meant to show the register allocator better than `fib`, since its hot loop has no calls: at `-O2` every variable of `count_primes` lives in a register and the inner loop touches no memory at all, where `-O0` loads and stores a frame slot for every variable it reads or writes. It doesn't. All four configurations run within noise of each other, because the inner loop is bound by one instruction: `idivq`, a 64-bit division whose latency is tens of cycles. The loads and stores `-O0` adds don't depend on it, and the CPU runs them in its shadow, with store-to-load forwarding making the frame slots nearly as fast as registers. A throwaway variant with `n % d == 0` replaced by a multiplication and comparison makes the point: there, `-O2` runs in half the time of `-O0`.
 
 **`-O1`** shrinks `fib` by a third, from 44 to 29 instructions, but runs only 5 to 10% faster than `-O0`, and single runs vary by up to 20% under WSL. What it removed is cheap for the CPU: register shuffles, `set`/`movzbq` and a `test`, which execute in parallel with the work that matters. Each call still pays for the same stack traffic: argument push and reload, frame setup, and spilling `n` to its slot and reloading it.
 
