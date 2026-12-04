@@ -320,7 +320,11 @@ pub fn print_function(function: &Function, preds: &[Vec<BlockId>]) -> String {
     }
     let _ = write!(out, "fn {}({})", function.name, params.join(", "));
     if let Some(sret) = function.sret {
-        let _ = write!(out, " sret {}", function.vreg_name(sret));
+        let _ = write!(
+            out,
+            "  # struct result through {}",
+            function.vreg_name(sret)
+        );
     }
     out.push('\n');
     for slot in &function.slots {

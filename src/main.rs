@@ -6,6 +6,8 @@
 mod asm;
 mod ast;
 mod ast_printer;
+#[allow(dead_code)]
+mod cfg;
 mod codegen;
 mod driver;
 mod error;
@@ -14,6 +16,8 @@ mod hir;
 mod hir_printer;
 mod layout;
 mod lexer;
+#[allow(dead_code)]
+mod lower;
 mod parser;
 mod peephole;
 mod span;
