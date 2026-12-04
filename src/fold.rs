@@ -82,6 +82,8 @@ pub fn is_pure(expr: &Expr) -> bool {
         ExprKind::Block(block) => is_pure_block(block),
         // A loop might not finish.
         ExprKind::While { .. } | ExprKind::Loop { .. } => false,
+        // Printing is an effect: never folded or dropped.
+        ExprKind::Print(_) => false,
         ExprKind::Call { .. } | ExprKind::Assign { .. } | ExprKind::Break | ExprKind::Return(_) => {
             false
         }
@@ -174,6 +176,7 @@ impl Folder {
                     self.expr(arg);
                 }
             }
+            ExprKind::Print(arg) => self.expr(arg),
             ExprKind::Field { base, .. } => self.expr(base),
             ExprKind::StructLit { fields, .. } => {
                 for field in fields {

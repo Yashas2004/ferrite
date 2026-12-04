@@ -293,6 +293,7 @@ impl FrameBuilder<'_> {
                     self.frame.value_temps.insert(expr as *const Expr, offset);
                 }
             }
+            ExprKind::Print(arg) => self.expr(arg),
             ExprKind::Field { base, .. } => self.expr(base),
             ExprKind::StructLit { fields, .. } => {
                 for field in fields {
@@ -851,6 +852,7 @@ impl<'a> Codegen<'a> {
     fn expr(&mut self, expr: &Expr) -> Result<(), CompileError> {
         match &expr.kind {
             ExprKind::IntLit(value) => self.load_immediate(*value),
+            ExprKind::Print(_) => unimplemented!("print in the stack machine"),
             ExprKind::BoolLit(value) => {
                 let bit = if *value { 1 } else { 0 };
                 self.emit(Inst::Mov(imm(bit), reg(Reg::Rax)));

@@ -418,6 +418,7 @@ impl<'a> Lowerer<'a> {
     fn expr(&mut self, expr: &Expr) -> Value {
         match &expr.kind {
             ExprKind::IntLit(value) => Value::Scalar(Operand::Imm(*value)),
+            ExprKind::Print(_) => unimplemented!("print in TAC"),
             ExprKind::BoolLit(value) => Value::Scalar(Operand::Imm(if *value { 1 } else { 0 })),
             ExprKind::UnitLit => Value::Nothing,
             ExprKind::Local(id) => match self.homes[id.0] {
@@ -869,6 +870,7 @@ fn assigns(expr: &Expr, local: LocalId) -> bool {
             root.kind == ExprKind::Local(local) || assigns(value, local)
         }
         ExprKind::Call { args, .. } => any_assigns(args.iter(), local),
+        ExprKind::Print(arg) => assigns(arg, local),
         ExprKind::Field { base, .. } => assigns(base, local),
         ExprKind::StructLit { fields, .. } => any_assigns(fields.iter(), local),
         ExprKind::If {

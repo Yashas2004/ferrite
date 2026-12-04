@@ -137,6 +137,9 @@ pub enum ExprKind {
         func: FnId,
         args: Vec<Expr>,
     },
+    /// The builtin `print(x)`: writes an `i64` in decimal, or a `bool` as
+    /// `true` or `false`, then a newline, to stdout. Its type is `()`.
+    Print(Box<Expr>),
     Field {
         base: Box<Expr>,
         /// Index into the base struct's `StructDef::fields`.

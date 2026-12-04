@@ -161,6 +161,12 @@ fn collect_declarations(program: &ast::Program) -> Result<Declarations<'_>, Comp
         let ast::Item::Fn(decl) = item else {
             continue;
         };
+        if decl.name.text == "print" {
+            return Err(CompileError::new(
+                "the name `print` is reserved for the builtin",
+                decl.name.span,
+            ));
+        }
         if let Some(previous) = decls.fn_ids.get(&decl.name.text) {
             let previous_span = decls.fns[previous.0].decl.name.span;
             return Err(duplicate_definition(&decl.name, previous_span));
@@ -798,6 +804,9 @@ impl<'d> FnChecker<'d> {
         args: &[ast::Expr],
         span: Span,
     ) -> Result<(hir::ExprKind, Ty), CompileError> {
+        if callee.text == "print" {
+            return self.check_print(args, span);
+        }
         let Some(&func) = self.decls.fn_ids.get(&callee.text) else {
             return Err(CompileError::new(
                 format!("cannot find function `{}` in this scope", callee.text),
@@ -838,6 +847,43 @@ impl<'d> FnChecker<'d> {
             args: checked_args,
         };
         Ok((kind, sig.ret_ty))
+    }
+
+    /// `print(x)`, the one builtin: `x` must be an `i64` or a `bool` (or
+    /// `!`, in which case the print is never reached).
+    fn check_print(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(hir::ExprKind, Ty), CompileError> {
+        if args.len() != 1 {
+            return Err(CompileError::new(
+                format!(
+                    "this function takes 1 argument but {} supplied",
+                    match args.len() {
+                        1 => "1 argument was".to_string(),
+                        n => format!("{n} arguments were"),
+                    }
+                ),
+                span,
+            )
+            .with_note("`print` is a builtin: it takes one `i64` or `bool`"));
+        }
+        let arg = self.check_expr(&args[0])?;
+        match arg.ty {
+            Ty::I64 | Ty::Bool | Ty::Never => {}
+            _ => {
+                return Err(CompileError::new(
+                    format!(
+                        "mismatched types: expected `i64` or `bool`, found `{}`",
+                        self.ty_name(arg.ty)
+                    ),
+                    value_span(&arg),
+                )
+                .with_note("`print` is a builtin: it takes one `i64` or `bool`"));
+            }
+        }
+        Ok((hir::ExprKind::Print(Box::new(arg)), Ty::Unit))
     }
 
     fn check_field(
@@ -1317,6 +1363,61 @@ fn two(a: i64, b: bool) -> i64 { a }
         let err = check_err(source);
         assert_eq!(err.message, "the name `f` is defined multiple times");
         assert_eq!(err.span, Span::new(13, 14));
+    }
+
+    #[test]
+    fn print_takes_an_i64_or_a_bool_and_returns_unit() {
+        let program = check_ok("fn main() { print(1); print(true); let u: () = print(-5 * 2); u }");
+        let main = &program.fns[0];
+        let hir::StmtKind::Expr { expr, .. } = &main.body.stmts[0].kind else {
+            panic!("expected an expression statement");
+        };
+        let hir::ExprKind::Print(arg) = &expr.kind else {
+            panic!("expected a print, got {:?}", expr.kind);
+        };
+        assert_eq!(arg.ty, Ty::I64);
+        assert_eq!(expr.ty, Ty::Unit);
+        // An argument of type `!` is accepted: the print is never reached.
+        check_ok("fn f() -> i64 { print(return 1); 2 }\nfn main() {}");
+    }
+
+    #[test]
+    fn print_rejects_other_types() {
+        let err = check_err("struct P { x: i64 }\nfn main() { print(P { x: 1 }) }");
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `i64` or `bool`, found `P`"
+        );
+        assert_eq!(err.span, Span::new(38, 48));
+        let err = check_err("fn main() { print(()) }");
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `i64` or `bool`, found `()`"
+        );
+    }
+
+    #[test]
+    fn print_takes_exactly_one_argument() {
+        let err = check_err("fn main() { print() }");
+        assert_eq!(
+            err.message,
+            "this function takes 1 argument but 0 arguments were supplied"
+        );
+        let err = check_err("fn main() { print(1, 2) }");
+        assert_eq!(
+            err.message,
+            "this function takes 1 argument but 2 arguments were supplied"
+        );
+        assert_eq!(err.span, Span::new(12, 23));
+    }
+
+    #[test]
+    fn print_is_reserved() {
+        let err = check_err("fn print(x: i64) {}\nfn main() {}");
+        assert_eq!(err.message, "the name `print` is reserved for the builtin");
+        assert_eq!(err.span, Span::new(3, 8));
+        // Locals and struct names live in other namespaces.
+        check_ok("struct print { x: i64 }\nfn main() { let print = 1; print(print) }");
     }
 
     #[test]

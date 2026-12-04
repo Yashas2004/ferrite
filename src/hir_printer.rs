@@ -195,6 +195,12 @@ impl<'a> Printer<'a> {
                 }
                 self.depth -= 1;
             }
+            ExprKind::Print(arg) => {
+                self.typed_line(role, "Print", ty, span);
+                self.depth += 1;
+                self.expr("", arg);
+                self.depth -= 1;
+            }
             ExprKind::Field { base, index } => {
                 let Ty::Struct(id) = base.ty else {
                     unreachable!("field access on a non-struct in HIR");
