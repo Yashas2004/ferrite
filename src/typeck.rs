@@ -1196,3 +1196,900 @@ fn join_with_and(items: &[String]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::LabelKind;
+    use crate::lexer::tokenize;
+    use crate::parser::parse_program;
+
+    // ---- Helpers ------------------------------------------------------
+
+    fn check(source: &str) -> Result<hir::Program, CompileError> {
+        let tokens = tokenize(source).expect("lexing should succeed");
+        let program = match parse_program(&tokens) {
+            Ok(program) => program,
+            Err(err) => panic!("parse failed: {}", err.render("test.rs", source)),
+        };
+        check_program(&program)
+    }
+
+    fn check_ok(source: &str) -> hir::Program {
+        match check(source) {
+            Ok(program) => program,
+            Err(err) => panic!("type check failed:\n{}", err.render("test.rs", source)),
+        }
+    }
+
+    fn check_err(source: &str) -> CompileError {
+        match check(source) {
+            Ok(_) => panic!("expected a type error in:\n{source}"),
+            Err(err) => err,
+        }
+    }
+
+    /// The span of the `n`th (0-based) occurrence of `needle` in `source`.
+    fn span_of_nth(source: &str, needle: &str, n: usize) -> Span {
+        let mut from = 0;
+        let mut count = 0;
+        loop {
+            let found = match source[from..].find(needle) {
+                Some(offset) => from + offset,
+                None => panic!("{needle:?} occurs fewer than {} times", n + 1),
+            };
+            if count == n {
+                return Span::new(found, found + needle.len());
+            }
+            count += 1;
+            from = found + needle.len();
+        }
+    }
+
+    fn span_of(source: &str, needle: &str) -> Span {
+        span_of_nth(source, needle, 0)
+    }
+
+    /// The first `len` bytes of the first occurrence of `context`. For
+    /// pointing at a short token that also occurs elsewhere, using the text
+    /// around it: `span_in(src, "c;", 1)` is the `c` followed by `;`.
+    fn span_in(source: &str, context: &str, len: usize) -> Span {
+        let span = span_of(source, context);
+        Span::new(span.start, span.start + len)
+    }
+
+    /// Definitions available to `type_of` and `body_err`.
+    const PRELUDE: &str = "\
+struct P { x: i64, y: i64 }
+fn main() {}
+fn two(a: i64, b: bool) -> i64 { a }
+";
+
+    /// Type-checks `expr` inside a function with parameters `c: bool`,
+    /// `n: i64` and `p: P`, and a mutable local `m: i64`. Returns the
+    /// expression's type as text.
+    fn type_of(expr: &str) -> String {
+        let source = format!(
+            "{PRELUDE}fn probe(c: bool, n: i64, p: P) {{ let mut m = 0; let result = {expr}; }}"
+        );
+        let program = check_ok(&source);
+        let probe = program.fns.last().unwrap();
+        let result = probe.locals.last().unwrap();
+        assert_eq!(result.name, "result");
+        result.ty.display(&program.struct_names()).to_string()
+    }
+
+    /// Type-checks a function body that must fail, in the same context as
+    /// `type_of`. Returns the error and the full source, for span checks.
+    fn body_err(body: &str) -> (CompileError, String) {
+        let source =
+            format!("{PRELUDE}fn probe(c: bool, n: i64, p: P) {{ let mut m = 0; {body} }}");
+        (check_err(&source), source)
+    }
+
+    fn label_spans(err: &CompileError) -> Vec<Span> {
+        let mut spans = Vec::new();
+        for label in &err.labels {
+            spans.push(label.span);
+        }
+        spans
+    }
+
+    // ---- Pass 1: declarations -----------------------------------------
+
+    #[test]
+    fn duplicate_struct_names() {
+        let source = "struct P {}\nstruct P {}\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "the name `P` is defined multiple times");
+        assert_eq!(err.span, span_of_nth(source, "P", 1));
+        assert_eq!(label_spans(&err), vec![span_of(source, "P")]);
+    }
+
+    #[test]
+    fn duplicate_fn_names() {
+        let source = "fn f() {}\nfn f() {}\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "the name `f` is defined multiple times");
+        assert_eq!(err.span, Span::new(13, 14));
+    }
+
+    #[test]
+    fn struct_and_fn_may_share_a_name() {
+        // Types and values live in separate namespaces, as in Rust.
+        check_ok("struct f { x: i64 }\nfn f() -> f { f { x: 1 } }\nfn main() {}");
+    }
+
+    #[test]
+    fn duplicate_field_names() {
+        let source = "struct P { x: i64, x: bool }\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "field `x` is already declared");
+        assert_eq!(err.span, span_of_nth(source, "x", 1));
+        assert_eq!(label_spans(&err), vec![span_of(source, "x")]);
+    }
+
+    #[test]
+    fn duplicate_param_names() {
+        let source = "fn f(a: i64, a: bool) {}\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(
+            err.message,
+            "identifier `a` is bound more than once in this parameter list"
+        );
+        assert_eq!(err.span, span_of_nth(source, "a", 1));
+    }
+
+    #[test]
+    fn unknown_types() {
+        let cases = [
+            "struct P { q: Q }\nfn main() {}",
+            "fn f(a: Q) {}\nfn main() {}",
+            "fn f() -> Q { f() }\nfn main() {}",
+            "fn main() { let a: Q = 1; }",
+        ];
+        for source in cases {
+            let err = check_err(source);
+            assert_eq!(
+                err.message, "cannot find type `Q` in this scope",
+                "{source}"
+            );
+            assert_eq!(err.span, span_of(source, "Q"), "{source}");
+        }
+    }
+
+    #[test]
+    fn builtin_type_names_cannot_be_structs() {
+        let err = check_err("struct i64 {}\nfn main() {}");
+        assert_eq!(
+            err.message,
+            "`i64` is a built-in type and cannot be redefined"
+        );
+    }
+
+    #[test]
+    fn items_can_be_used_before_their_declaration() {
+        check_ok(
+            "fn main() -> i64 { make().x }\n\
+             fn make() -> P { P { x: 1 } }\n\
+             struct P { x: i64 }",
+        );
+    }
+
+    #[test]
+    fn nested_structs_by_value_are_fine() {
+        check_ok(
+            "struct Point { x: i64, y: i64 }\n\
+             struct Rect { a: Point, b: Point }\n\
+             fn main() {}",
+        );
+    }
+
+    #[test]
+    fn struct_containing_itself() {
+        let source = "struct A { x: i64, a: A }\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "recursive type `A` has infinite size");
+        assert_eq!(err.span, span_of(source, "a: A"));
+    }
+
+    #[test]
+    fn mutually_recursive_structs() {
+        let source = "struct A { b: B }\nstruct B { a: A }\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "recursive type `A` has infinite size");
+        assert_eq!(err.span, span_of(source, "b: B"));
+    }
+
+    #[test]
+    fn recursion_is_reported_where_the_cycle_starts() {
+        // `C` refers to the cycle but is not part of it.
+        let source = "struct C { a: A }\nstruct A { b: B }\nstruct B { c: Q, a: A }\nstruct Q {}\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "recursive type `A` has infinite size");
+        assert_eq!(err.span, span_of(source, "b: B"));
+    }
+
+    #[test]
+    fn main_is_required() {
+        let err = check_err("fn f() {}");
+        assert_eq!(err.message, "`main` function not found");
+    }
+
+    #[test]
+    fn main_must_not_take_parameters() {
+        let source = "fn main(a: i64, b: i64) {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "`main` function must not take parameters");
+        assert_eq!(err.span, span_of(source, "a: i64, b: i64"));
+    }
+
+    #[test]
+    fn main_must_return_i64_or_unit() {
+        check_ok("fn main() -> i64 { 0 }");
+        check_ok("fn main() {}");
+        check_ok("fn main() -> () {}");
+        let source = "fn main() -> bool { true }";
+        let err = check_err(source);
+        assert_eq!(
+            err.message,
+            "`main` must return `i64` or `()`, found `bool`"
+        );
+        assert_eq!(err.span, span_of(source, "bool"));
+        let err = check_err("struct S {}\nfn main() -> S { S {} }");
+        assert_eq!(err.message, "`main` must return `i64` or `()`, found `S`");
+    }
+
+    // ---- Literals, variables, operators -------------------------------
+
+    #[test]
+    fn literal_types() {
+        assert_eq!(type_of("1"), "i64");
+        assert_eq!(type_of("true"), "bool");
+        assert_eq!(type_of("()"), "()");
+        assert_eq!(type_of("P { x: 1, y: 2 }"), "P");
+    }
+
+    #[test]
+    fn unknown_variable() {
+        let (err, source) = body_err("let a = zz + 1;");
+        assert_eq!(err.message, "cannot find value `zz` in this scope");
+        assert_eq!(err.span, span_of(&source, "zz"));
+    }
+
+    #[test]
+    fn unary_operators() {
+        assert_eq!(type_of("-n"), "i64");
+        assert_eq!(type_of("!c"), "bool");
+        assert_eq!(type_of("-9223372036854775808"), "i64");
+    }
+
+    #[test]
+    fn unary_minus_needs_i64() {
+        let (err, source) = body_err("let a = -c;");
+        assert_eq!(
+            err.message,
+            "cannot apply unary operator `-` to type `bool`"
+        );
+        assert_eq!(err.span, span_of(&source, "-c"));
+    }
+
+    #[test]
+    fn unary_not_needs_bool() {
+        let (err, source) = body_err("let a = !n;");
+        assert_eq!(err.message, "cannot apply unary operator `!` to type `i64`");
+        assert_eq!(err.span, span_of(&source, "!n"));
+        assert_eq!(err.notes, vec!["bitwise not is not supported yet"]);
+
+        let (err, _) = body_err("let a = !p;");
+        assert_eq!(err.message, "cannot apply unary operator `!` to type `P`");
+        assert!(err.notes.is_empty());
+    }
+
+    #[test]
+    fn arithmetic() {
+        for op in ["+", "-", "*", "/", "%"] {
+            assert_eq!(type_of(&format!("n {op} 2")), "i64");
+        }
+        let (err, source) = body_err("let a = n + c;");
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `i64`, found `bool`"
+        );
+        assert_eq!(err.span, span_in(&source, "c;", 1));
+        assert_eq!(err.notes, vec!["`+` needs operands of type `i64`"]);
+
+        let (err, source) = body_err("let a = true * n;");
+        assert_eq!(err.span, span_of(&source, "true"));
+    }
+
+    #[test]
+    fn ordering_comparisons() {
+        for op in ["<", "<=", ">", ">="] {
+            assert_eq!(type_of(&format!("n {op} 2")), "bool");
+        }
+        let (err, source) = body_err("let a = c < true;");
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `i64`, found `bool`"
+        );
+        assert_eq!(err.span, span_in(&source, "c <", 1));
+    }
+
+    #[test]
+    fn equality() {
+        assert_eq!(type_of("n == 2"), "bool");
+        assert_eq!(type_of("c != false"), "bool");
+        assert_eq!(type_of("(n < 2) == c"), "bool");
+    }
+
+    #[test]
+    fn equality_needs_same_types() {
+        let (err, source) = body_err("let a = n == true;");
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `i64`, found `bool`"
+        );
+        assert_eq!(err.span, span_of(&source, "true"));
+        assert_eq!(label_spans(&err), vec![span_in(&source, "n ==", 1)]);
+    }
+
+    #[test]
+    fn equality_rejects_structs_and_unit() {
+        let (err, source) = body_err("let a = p == p;");
+        assert_eq!(
+            err.message,
+            "binary operation `==` cannot be applied to type `P`"
+        );
+        assert_eq!(err.span, span_of(&source, "p == p"));
+
+        let (err, _) = body_err("let a = () != ();");
+        assert_eq!(
+            err.message,
+            "binary operation `!=` cannot be applied to type `()`"
+        );
+    }
+
+    #[test]
+    fn logical_operators() {
+        assert_eq!(type_of("c && !c || n < 1"), "bool");
+        let (err, source) = body_err("let a = c && n;");
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `bool`, found `i64`"
+        );
+        assert_eq!(err.span, span_in(&source, "n;", 1));
+    }
+
+    // ---- let and scopes -----------------------------------------------
+
+    #[test]
+    fn let_infers_type_from_initializer() {
+        let program = check_ok("fn main() { let a = 1 < 2; let b = a; }");
+        let locals = &program.fns[0].locals;
+        assert_eq!(locals[0].ty, Ty::Bool);
+        assert_eq!(locals[1].ty, Ty::Bool);
+    }
+
+    #[test]
+    fn let_annotation_must_match() {
+        check_ok("fn main() { let a: i64 = 1; let b: bool = true; let u: () = (); }");
+        let source = "fn main() { let a: i64 = true; }";
+        let err = check_err(source);
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `i64`, found `bool`"
+        );
+        assert_eq!(err.span, span_of(source, "true"));
+        assert_eq!(label_spans(&err), vec![span_of(source, "i64")]);
+        assert_eq!(
+            err.labels[0].message,
+            "expected due to this type annotation"
+        );
+    }
+
+    #[test]
+    fn let_name_is_in_scope_only_after_its_initializer() {
+        let source = "fn main() { let x = x + 1; }";
+        let err = check_err(source);
+        assert_eq!(err.message, "cannot find value `x` in this scope");
+        assert_eq!(err.span, span_of_nth(source, "x", 1));
+
+        // With an earlier `x`, the initializer refers to it.
+        let program = check_ok("fn main() { let x = 1; let x = x == 1; }");
+        let fn_def = &program.fns[0];
+        assert_eq!(fn_def.locals.len(), 2);
+        assert_eq!(fn_def.locals[0].ty, Ty::I64);
+        assert_eq!(fn_def.locals[1].ty, Ty::Bool);
+        // The second `let`'s initializer uses local 0.
+        let hir::StmtKind::Let { init, .. } = &fn_def.body.stmts[1].kind else {
+            panic!("expected a let");
+        };
+        let hir::ExprKind::Binary { lhs, .. } = &init.kind else {
+            panic!("expected a comparison");
+        };
+        assert_eq!(lhs.kind, hir::ExprKind::Local(hir::LocalId(0)));
+    }
+
+    #[test]
+    fn shadowing_creates_a_new_local() {
+        assert_eq!(type_of("{ let x = 1; let x = x == 1; x }"), "bool");
+    }
+
+    #[test]
+    fn block_locals_do_not_leak() {
+        let source = "fn main() -> i64 { { let y = 1; } y }";
+        let err = check_err(source);
+        assert_eq!(err.message, "cannot find value `y` in this scope");
+        assert_eq!(err.span, span_of_nth(source, "y", 1));
+    }
+
+    #[test]
+    fn inner_shadowing_ends_with_the_block() {
+        // Inside the block `x` is a bool; after it, the outer i64 again.
+        assert_eq!(type_of("{ let x = 1; { let x = true; } x }"), "i64");
+    }
+
+    #[test]
+    fn parameters_are_locals_and_can_be_shadowed() {
+        let program = check_ok("fn f(a: i64, b: bool) -> bool { let a = b; a }\nfn main() {}");
+        let fn_def = &program.fns[0];
+        assert_eq!(fn_def.params, vec![hir::LocalId(0), hir::LocalId(1)]);
+        assert_eq!(fn_def.locals[2].name, "a");
+        assert_eq!(fn_def.locals[2].ty, Ty::Bool);
+    }
+
+    // ---- Assignment and mutability ------------------------------------
+
+    #[test]
+    fn assignment_to_mutable_local() {
+        assert_eq!(type_of("m = 5"), "()");
+        check_ok("fn main() { let mut x = 1; x = x + 1; }");
+    }
+
+    #[test]
+    fn assignment_to_immutable_local() {
+        let source = "fn main() {\n    let x = 1;\n    x = 2;\n}";
+        let err = check_err(source);
+        assert_eq!(err.message, "cannot assign twice to immutable variable `x`");
+        assert_eq!(err.span, span_of(source, "x = 2"));
+        assert_eq!(err.labels.len(), 1);
+        assert_eq!(err.labels[0].kind, LabelKind::Help);
+        assert_eq!(err.labels[0].span, span_of(source, "x"));
+        assert_eq!(
+            err.labels[0].message,
+            "consider making this binding mutable: `mut x`"
+        );
+    }
+
+    #[test]
+    fn assignment_to_parameter() {
+        let source = "fn f(a: i64) { a = 1; }\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "cannot assign to immutable argument `a`");
+        assert_eq!(err.span, span_of(source, "a = 1"));
+    }
+
+    #[test]
+    fn assignment_through_fields_needs_mutable_root() {
+        let source = "struct P { x: i64 }\nfn main() { let p = P { x: 0 }; p.x = 1; }";
+        let err = check_err(source);
+        assert_eq!(
+            err.message,
+            "cannot assign to `p.x`, as `p` is not declared as mutable"
+        );
+        assert_eq!(err.span, span_of(source, "p.x = 1"));
+        assert_eq!(label_spans(&err), vec![span_in(source, "p =", 1)]);
+
+        check_ok("struct P { x: i64 }\nfn main() { let mut p = P { x: 0 }; p.x = 1; }");
+        check_ok(
+            "struct I { v: i64 }\nstruct O { i: I }\n\
+             fn main() { let mut o = O { i: I { v: 0 } }; o.i.v = 1; o.i = I { v: 2 }; }",
+        );
+    }
+
+    #[test]
+    fn assignment_value_must_match_target() {
+        let (err, source) = body_err("m = true;");
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `i64`, found `bool`"
+        );
+        assert_eq!(err.span, span_of(&source, "true"));
+        assert_eq!(err.labels[0].message, "expected because `m` has type `i64`");
+    }
+
+    #[test]
+    fn chained_assignment_is_a_type_error() {
+        let source = "fn main() { let mut a = 1; let mut b = 2; a = b = 3; }";
+        let err = check_err(source);
+        assert_eq!(err.message, "mismatched types: expected `i64`, found `()`");
+        assert_eq!(err.span, span_of(source, "b = 3"));
+    }
+
+    // ---- Calls --------------------------------------------------------
+
+    #[test]
+    fn call_returns_the_declared_type() {
+        assert_eq!(type_of("two(1, true)"), "i64");
+    }
+
+    #[test]
+    fn call_to_unknown_function() {
+        let (err, source) = body_err("nope(1);");
+        assert_eq!(err.message, "cannot find function `nope` in this scope");
+        assert_eq!(err.span, span_of(&source, "nope"));
+    }
+
+    #[test]
+    fn call_with_wrong_arity() {
+        let (err, source) = body_err("two(1);");
+        assert_eq!(
+            err.message,
+            "this function takes 2 arguments but 1 argument was supplied"
+        );
+        assert_eq!(err.span, span_of(&source, "two(1)"));
+        assert_eq!(label_spans(&err), vec![span_of(&source, "two")]);
+
+        let source = "fn f(a: i64) {}\nfn main() { f(1, 2); }";
+        assert_eq!(
+            check_err(source).message,
+            "this function takes 1 argument but 2 arguments were supplied"
+        );
+        let source = "fn f() {}\nfn main() { f(1); }";
+        assert_eq!(
+            check_err(source).message,
+            "this function takes 0 arguments but 1 argument was supplied"
+        );
+    }
+
+    #[test]
+    fn call_argument_types() {
+        let (err, source) = body_err("two(c, true);");
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `i64`, found `bool`"
+        );
+        assert_eq!(err.span, span_in(&source, "c, true", 1));
+        assert_eq!(label_spans(&err), vec![span_of(&source, "a: i64")]);
+        assert_eq!(err.labels[0].message, "parameter declared here");
+    }
+
+    // ---- Structs ------------------------------------------------------
+
+    #[test]
+    fn struct_literal_fields_are_reordered_to_declaration_order() {
+        let program =
+            check_ok("struct P { x: i64, y: bool }\nfn main() { let p = P { y: true, x: 1 }; }");
+        let hir::StmtKind::Let { init, .. } = &program.fns[0].body.stmts[0].kind else {
+            panic!("expected a let");
+        };
+        let hir::ExprKind::StructLit {
+            fields, eval_order, ..
+        } = &init.kind
+        else {
+            panic!("expected a struct literal");
+        };
+        assert_eq!(fields[0].kind, hir::ExprKind::IntLit(1));
+        assert_eq!(fields[1].kind, hir::ExprKind::BoolLit(true));
+        assert_eq!(eval_order, &vec![1, 0]);
+    }
+
+    #[test]
+    fn struct_literal_unknown_struct() {
+        let (err, source) = body_err("let q = Q { x: 1 };");
+        assert_eq!(err.message, "cannot find struct `Q` in this scope");
+        assert_eq!(err.span, span_of(&source, "Q"));
+    }
+
+    #[test]
+    fn struct_literal_unknown_field() {
+        let (err, source) = body_err("let q = P { x: 1, z: 2, y: 3 };");
+        assert_eq!(err.message, "struct `P` has no field named `z`");
+        assert_eq!(err.span, span_of(&source, "z"));
+    }
+
+    #[test]
+    fn struct_literal_duplicate_field() {
+        let (err, source) = body_err("let q = P { x: 1, x: 2, y: 3 };");
+        assert_eq!(err.message, "field `x` specified more than once");
+        assert_eq!(err.span, span_in(&source, "x: 2", 1));
+        assert_eq!(label_spans(&err), vec![span_in(&source, "x: 1", 1)]);
+    }
+
+    #[test]
+    fn struct_literal_missing_fields() {
+        let (err, source) = body_err("let q = P { x: 1 };");
+        assert_eq!(err.message, "missing field `y` in initializer of `P`");
+        assert_eq!(err.span, span_in(&source, "P { x: 1 }", 1));
+
+        let (err, _) = body_err("let q = P {};");
+        assert_eq!(
+            err.message,
+            "missing fields `x` and `y` in initializer of `P`"
+        );
+
+        let err =
+            check_err("struct T { a: i64, b: i64, c: i64 }\nfn main() { let t = T { b: 1 }; }");
+        assert_eq!(
+            err.message,
+            "missing fields `a` and `c` in initializer of `T`"
+        );
+        let err = check_err("struct T { a: i64, b: i64, c: i64 }\nfn main() { let t = T {}; }");
+        assert_eq!(
+            err.message,
+            "missing fields `a`, `b` and `c` in initializer of `T`"
+        );
+    }
+
+    #[test]
+    fn struct_literal_field_types() {
+        let (err, source) = body_err("let q = P { x: 1, y: c };");
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `i64`, found `bool`"
+        );
+        assert_eq!(err.span, span_in(&source, "c }", 1));
+        assert_eq!(label_spans(&err), vec![span_of(&source, "y: i64")]);
+    }
+
+    #[test]
+    fn field_access() {
+        assert_eq!(type_of("p.x"), "i64");
+        let program = check_ok(
+            "struct I { v: bool }\nstruct O { n: i64, i: I }\n\
+             fn main() { let o = O { n: 1, i: I { v: true } }; let v = o.i.v; }",
+        );
+        assert_eq!(program.fns[0].locals[1].ty, Ty::Bool);
+    }
+
+    #[test]
+    fn field_access_on_non_struct() {
+        let (err, source) = body_err("let a = n.x;");
+        assert_eq!(err.message, "no field `x` on type `i64`");
+        assert_eq!(err.span, span_in(&source, "x;", 1));
+    }
+
+    #[test]
+    fn field_access_to_unknown_field() {
+        let (err, source) = body_err("let a = p.z;");
+        assert_eq!(err.message, "no field `z` on type `P`");
+        assert_eq!(err.span, span_of(&source, "z"));
+    }
+
+    // ---- if, while, loop, break, return -------------------------------
+
+    #[test]
+    fn if_condition_must_be_bool() {
+        let (err, source) = body_err("if n { }");
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `bool`, found `i64`"
+        );
+        assert_eq!(err.span, span_in(&source, "n {", 1));
+    }
+
+    #[test]
+    fn if_without_else_must_be_unit() {
+        assert_eq!(type_of("if c { m = 1; }"), "()");
+        let (err, source) = body_err("let a = if c { 1 };");
+        assert_eq!(err.message, "mismatched types: expected `()`, found `i64`");
+        assert_eq!(err.span, span_in(&source, "1 }", 1));
+    }
+
+    #[test]
+    fn if_else_branches_must_agree() {
+        assert_eq!(type_of("if c { 1 } else { 2 }"), "i64");
+        assert_eq!(type_of("if c { 1 } else if !c { 2 } else { 3 }"), "i64");
+        let (err, source) = body_err("let a = if c { 1 } else { false };");
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `i64`, found `bool`"
+        );
+        assert_eq!(err.span, span_of(&source, "false"));
+        assert_eq!(label_spans(&err), vec![span_in(&source, "1 }", 1)]);
+    }
+
+    #[test]
+    fn never_unifies_with_the_other_branch() {
+        assert_eq!(type_of("if c { return; } else { 2 }"), "i64");
+        assert_eq!(type_of("if c { 2 } else { return; }"), "i64");
+        assert_eq!(type_of("if c { return; } else { loop {} }"), "!");
+        check_ok("fn f(c: bool) -> i64 { if c { return 1; } else { 2 } }\nfn main() {}");
+    }
+
+    #[test]
+    fn while_loop() {
+        assert_eq!(type_of("while c { m = m + 1; }"), "()");
+        let (err, _) = body_err("while n { }");
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `bool`, found `i64`"
+        );
+        let (err, source) = body_err("while c { 1 }");
+        assert_eq!(err.message, "mismatched types: expected `()`, found `i64`");
+        assert_eq!(err.span, span_in(&source, "1 }", 1));
+    }
+
+    #[test]
+    fn loop_type_depends_on_break() {
+        assert_eq!(type_of("loop { break; }"), "()");
+        assert_eq!(type_of("loop { if c { break; } }"), "()");
+        assert_eq!(type_of("loop { }"), "!");
+        assert_eq!(type_of("loop { return; }"), "!");
+    }
+
+    #[test]
+    fn break_targets_the_innermost_loop() {
+        // The inner loop has a break; the outer one does not.
+        assert_eq!(type_of("loop { loop { break; } }"), "!");
+        assert_eq!(type_of("loop { while c { break; } }"), "!");
+        assert_eq!(type_of("loop { loop { } break; }"), "()");
+    }
+
+    #[test]
+    fn loop_body_must_be_unit() {
+        let (err, _) = body_err("loop { 1 }");
+        assert_eq!(err.message, "mismatched types: expected `()`, found `i64`");
+    }
+
+    #[test]
+    fn break_outside_of_a_loop() {
+        let (err, source) = body_err("if c { break; }");
+        assert_eq!(err.message, "`break` outside of a loop");
+        assert_eq!(err.span, span_of(&source, "break"));
+        check_ok("fn main() { while true { break; } }");
+    }
+
+    #[test]
+    fn break_and_return_have_type_never() {
+        assert_eq!(type_of("loop { let b = break; }"), "()");
+        let program = check_ok("fn main() { loop { let b = break; } }");
+        assert_eq!(program.fns[0].locals[0].ty, Ty::Never);
+        assert_eq!(type_of("return"), "!");
+    }
+
+    #[test]
+    fn return_value_must_match() {
+        check_ok("fn f() -> i64 { return 1; }\nfn main() {}");
+        let source = "fn f() -> i64 { return true; }\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `i64`, found `bool`"
+        );
+        assert_eq!(err.span, span_of(source, "true"));
+        assert_eq!(label_spans(&err), vec![span_of(source, "i64")]);
+        assert_eq!(
+            err.labels[0].message,
+            "expected `i64` because of the return type"
+        );
+    }
+
+    #[test]
+    fn return_with_value_in_unit_fn() {
+        let source = "fn f() { return 1; }\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "mismatched types: expected `()`, found `i64`");
+        assert_eq!(label_spans(&err), vec![span_in(source, "f()", 1)]);
+    }
+
+    #[test]
+    fn bare_return_needs_unit_fn() {
+        check_ok("fn f() { return; }\nfn main() {}");
+        let source = "fn f() -> i64 { return; }\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "mismatched types: expected `i64`, found `()`");
+        assert_eq!(err.span, span_of(source, "return"));
+    }
+
+    // ---- Blocks and function bodies -----------------------------------
+
+    #[test]
+    fn block_type_is_tail_type_or_unit() {
+        assert_eq!(type_of("{ 1 }"), "i64");
+        assert_eq!(type_of("{ 1; }"), "()");
+        assert_eq!(type_of("{ }"), "()");
+    }
+
+    #[test]
+    fn block_with_diverging_statement_is_never() {
+        assert_eq!(type_of("{ return; }"), "!");
+        assert_eq!(type_of("{ m = 1; return; }"), "!");
+        assert_eq!(type_of("{ let z = return; }"), "!");
+        assert_eq!(type_of("{ loop {} }"), "!");
+    }
+
+    #[test]
+    fn divergence_satisfies_return_types() {
+        check_ok("fn f() -> i64 { return 1; }\nfn main() {}");
+        check_ok("fn f() -> i64 { loop {} }\nfn main() {}");
+        check_ok("fn f() -> bool { loop { return true; } }\nfn main() {}");
+        check_ok("fn f(c: bool) -> i64 { if c { return 1; } else { return 2; } }\nfn main() {}");
+    }
+
+    #[test]
+    fn loop_with_break_does_not_satisfy_return_type() {
+        let source = "fn f() -> i64 { loop { break; } }\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "mismatched types: expected `i64`, found `()`");
+        assert_eq!(err.span, span_of(source, "loop { break; }"));
+        assert_eq!(label_spans(&err), vec![span_of(source, "i64")]);
+    }
+
+    #[test]
+    fn fn_body_must_match_return_type() {
+        let source = "fn f() -> i64 { true }\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(
+            err.message,
+            "mismatched types: expected `i64`, found `bool`"
+        );
+        assert_eq!(err.span, span_of(source, "true"));
+        assert_eq!(label_spans(&err), vec![span_of(source, "i64")]);
+    }
+
+    #[test]
+    fn fn_body_without_tail() {
+        let source = "fn f() -> i64 { 1; }\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "mismatched types: expected `i64`, found `()`");
+        assert_eq!(err.span, span_of(source, "i64"));
+        assert_eq!(
+            err.notes,
+            vec!["the function body has no tail expression, so it evaluates to `()`"]
+        );
+    }
+
+    #[test]
+    fn unit_fn_with_value_tail() {
+        let source = "fn f() { 1 }\nfn main() {}";
+        let err = check_err(source);
+        assert_eq!(err.message, "mismatched types: expected `()`, found `i64`");
+        assert_eq!(err.span, span_of(source, "1"));
+    }
+
+    #[test]
+    fn block_like_statement_without_semicolon_must_be_unit() {
+        check_ok("fn main() { if true { } let a = 1; }");
+        check_ok("fn main() { if true { 1 } else { 2 }; let a = 1; }");
+        let source = "fn main() -> i64 { if true { 1 } else { 2 } 3 }";
+        let err = check_err(source);
+        assert_eq!(err.message, "mismatched types: expected `()`, found `i64`");
+        assert_eq!(err.span, span_of(source, "if true { 1 } else { 2 }"));
+    }
+
+    // ---- HIR shape ----------------------------------------------------
+
+    #[test]
+    fn calls_and_fields_are_resolved() {
+        let program = check_ok(
+            "struct P { a: i64, b: i64 }\n\
+             fn get(p: P) -> i64 { p.b }\n\
+             fn main() -> i64 { get(P { a: 1, b: 2 }) }",
+        );
+        assert_eq!(program.main, FnId(1));
+        let hir::ExprKind::Field { index, .. } = &program.fns[0].body.tail.as_ref().unwrap().kind
+        else {
+            panic!("expected a field access");
+        };
+        assert_eq!(*index, 1);
+        let hir::ExprKind::Call { func, .. } = &program.fns[1].body.tail.as_ref().unwrap().kind
+        else {
+            panic!("expected a call");
+        };
+        assert_eq!(*func, FnId(0));
+    }
+
+    #[test]
+    fn example_programs_type_check() {
+        let examples = [
+            include_str!("../examples/fib.rs"),
+            include_str!("../examples/factorial.rs"),
+            include_str!("../examples/point.rs"),
+        ];
+        for source in examples {
+            check_ok(source);
+        }
+    }
+}
