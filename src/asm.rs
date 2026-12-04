@@ -11,6 +11,7 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reg {
     Rax,
+    Rbx,
     Rcx,
     Rdx,
     Rsi,
@@ -19,9 +20,12 @@ pub enum Reg {
     Rbp,
     R8,
     R9,
+    R10,
     R11,
     R12,
     R13,
+    R14,
+    R15,
     /// The low byte of %rax, written by `set<cc>`.
     Al,
 }
@@ -30,6 +34,7 @@ impl Reg {
     pub fn name(self) -> &'static str {
         match self {
             Reg::Rax => "%rax",
+            Reg::Rbx => "%rbx",
             Reg::Rcx => "%rcx",
             Reg::Rdx => "%rdx",
             Reg::Rsi => "%rsi",
@@ -38,9 +43,12 @@ impl Reg {
             Reg::Rbp => "%rbp",
             Reg::R8 => "%r8",
             Reg::R9 => "%r9",
+            Reg::R10 => "%r10",
             Reg::R11 => "%r11",
             Reg::R12 => "%r12",
             Reg::R13 => "%r13",
+            Reg::R14 => "%r14",
+            Reg::R15 => "%r15",
             Reg::Al => "%al",
         }
     }

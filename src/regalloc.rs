@@ -18,12 +18,52 @@
 //! 3. An interval *crosses a call* if a call lies strictly inside it: the
 //!    vreg holds a value from before the call that is read after it. Its
 //!    register must survive the call.
+//! 4. Linear scan: walk the intervals by start, keeping the *active* ones
+//!    (those that hold a register at the current point). Intervals that
+//!    ended before the current one starts give their registers back. The
+//!    current interval takes a free register if there is one; if not, of
+//!    it and the active intervals that could give it their register, the
+//!    one that ends furthest away is spilled, since it would hold a
+//!    register longest. A spilled vreg lives in its own frame slot for its
+//!    whole life, as every vreg does in the naive backend.
+//!
+//! The register pool:
+//!
+//! - %rbx, %r12, %r13, %r14 and %r15 are callee-saved: a call preserves
+//!   them, so any interval may use them, including one that crosses a
+//!   call. A function that uses one saves it in its prologue and restores
+//!   it in its epilogue.
+//! - %r10 is caller-saved: a call may overwrite it, so only intervals
+//!   that cross no call may use it. It costs no save and restore, so
+//!   those intervals take it first.
+//! - %rax, %rcx, %rdx and %r11 are never allocated: the backend uses them
+//!   as scratch registers, for operands that live in the frame, division
+//!   (`idivq` uses %rax and %rdx), and memory-to-memory copies.
+//! - The argument registers (%rdi, %rsi, %rdx, %rcx, %r8, %r9) are never
+//!   allocated either. That avoids the *parallel move* problem: setting up
+//!   a call means moving every argument into its register at once. If a
+//!   vreg could live in, say, %rsi while it was the first argument, then
+//!   moving it to %rdi and the second argument to %rsi would have to be
+//!   ordered so that no move overwrites a value another move still has to
+//!   read, and a cycle (%rdi and %rsi swapped) would need a temporary.
+//!   With no vreg in an argument register, the moves can't interfere and
+//!   go in any order. The same holds for parameters on entry. The cost is
+//!   six registers the allocator can't use.
 
 use std::fmt::Write;
 
+use crate::asm::Reg;
 use crate::cfg;
 use crate::liveness::{self, Liveness};
 use crate::tac::{self, BlockId, Function, Inst, Param, VReg};
+
+/// Registers that calls preserve, in the order the allocator hands them
+/// out. Any interval may use them.
+pub const CALLEE_SAVED: [Reg; 5] = [Reg::Rbx, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+
+/// Registers that calls may overwrite. Only intervals that cross no call
+/// may use them.
+pub const CALLER_SAVED: [Reg; 1] = [Reg::R10];
 
 /// The number of every instruction and terminator.
 pub struct Linear {
@@ -164,7 +204,11 @@ pub fn print_numbered(function: &Function, linear: &Linear) -> String {
     if let Some(sret) = function.sret {
         params.push(function.vreg_name(sret).to_string());
     }
-    let _ = writeln!(out, "{:>4}  entry: {}", 0, params.join(", "));
+    if params.is_empty() {
+        let _ = writeln!(out, "{:>4}  entry", 0);
+    } else {
+        let _ = writeln!(out, "{:>4}  entry: {}", 0, params.join(", "));
+    }
     for id in &linear.order {
         let index = id.0 as usize;
         let block = function.block(*id);
@@ -183,6 +227,199 @@ pub fn print_numbered(function: &Function, linear: &Linear) -> String {
             let _ = writeln!(out, "{:>4}    {}", last, tac::print_term(function, term));
         }
     }
+    out
+}
+
+/// Where a vreg lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Location {
+    Reg(Reg),
+    /// Spill slot `n`: one 8-byte slot in the frame per spilled vreg.
+    Spill(usize),
+}
+
+/// The registers the allocator may use. Tests use smaller pools, to force
+/// spills.
+#[derive(Debug, Clone)]
+pub struct Pool {
+    pub callee_saved: Vec<Reg>,
+    pub caller_saved: Vec<Reg>,
+}
+
+impl Pool {
+    /// Every register the allocator may use.
+    pub fn full() -> Pool {
+        Pool {
+            callee_saved: CALLEE_SAVED.to_vec(),
+            caller_saved: CALLER_SAVED.to_vec(),
+        }
+    }
+
+    /// The registers `interval` may use, in order of preference:
+    /// caller-saved first, since they cost no save and restore.
+    fn candidates(&self, interval: &Interval) -> Vec<Reg> {
+        let mut regs = Vec::new();
+        if !interval.crosses_call {
+            regs.extend_from_slice(&self.caller_saved);
+        }
+        regs.extend_from_slice(&self.callee_saved);
+        regs
+    }
+}
+
+pub struct Allocation {
+    /// Indexed by `VReg`; `None` for a vreg that appears nowhere.
+    pub locations: Vec<Option<Location>>,
+    /// The intervals the allocation was made from (empty for the naive
+    /// allocation, which needs none).
+    pub intervals: Vec<Interval>,
+    pub linear: Option<Linear>,
+    pub spill_slots: usize,
+    /// The callee-saved registers used, in `CALLEE_SAVED` order: the ones
+    /// the function must save and restore.
+    pub callee_saved_used: Vec<Reg>,
+}
+
+impl Allocation {
+    pub fn location(&self, vreg: VReg) -> Location {
+        self.locations[vreg.0 as usize].expect("only vregs that appear are asked for")
+    }
+}
+
+/// Allocates registers from `pool` for every vreg of `function`.
+pub fn allocate(function: &Function, pool: &Pool) -> Allocation {
+    let (linear, intervals) = compute_intervals(function);
+    let mut locations: Vec<Option<Location>> = vec![None; function.vregs.len()];
+    let mut spill_slots = 0;
+    // Indices into `intervals` of the intervals holding a register.
+    let mut active: Vec<usize> = Vec::new();
+
+    for current in 0..intervals.len() {
+        let interval = intervals[current];
+
+        // Expire the intervals that ended before this one starts. Ending
+        // *at* its start is not enough: that point may read the old value
+        // and write the new one (`t2 = t1 + 1`), so the two need different
+        // registers.
+        let mut still_active = Vec::new();
+        for index in active {
+            if intervals[index].end >= interval.start {
+                still_active.push(index);
+            }
+        }
+        active = still_active;
+
+        let candidates = pool.candidates(&interval);
+        let mut free = None;
+        for reg in &candidates {
+            let mut taken = false;
+            for index in &active {
+                if locations[intervals[*index].vreg.0 as usize] == Some(Location::Reg(*reg)) {
+                    taken = true;
+                }
+            }
+            if !taken {
+                free = Some(*reg);
+                break;
+            }
+        }
+        if let Some(reg) = free {
+            locations[interval.vreg.0 as usize] = Some(Location::Reg(reg));
+            active.push(current);
+            continue;
+        }
+
+        // No register is free: spill whichever ends furthest away, of this
+        // interval and the active ones holding a register it may use.
+        let mut furthest: Option<usize> = None;
+        for index in &active {
+            let Some(Location::Reg(reg)) = locations[intervals[*index].vreg.0 as usize] else {
+                continue;
+            };
+            if !candidates.contains(&reg) {
+                continue;
+            }
+            let ends_later = match furthest {
+                None => true,
+                Some(best) => intervals[*index].end > intervals[best].end,
+            };
+            if ends_later {
+                furthest = Some(*index);
+            }
+        }
+        match furthest {
+            Some(victim) if intervals[victim].end > interval.end => {
+                let victim_vreg = intervals[victim].vreg.0 as usize;
+                let reg = locations[victim_vreg];
+                locations[victim_vreg] = Some(Location::Spill(spill_slots));
+                spill_slots += 1;
+                locations[interval.vreg.0 as usize] = reg;
+                let mut still_active = Vec::new();
+                for index in active {
+                    if index != victim {
+                        still_active.push(index);
+                    }
+                }
+                active = still_active;
+                active.push(current);
+            }
+            _ => {
+                locations[interval.vreg.0 as usize] = Some(Location::Spill(spill_slots));
+                spill_slots += 1;
+            }
+        }
+    }
+
+    let mut callee_saved_used = Vec::new();
+    for reg in CALLEE_SAVED {
+        if locations.contains(&Some(Location::Reg(reg))) {
+            callee_saved_used.push(reg);
+        }
+    }
+    Allocation {
+        locations,
+        intervals,
+        linear: Some(linear),
+        spill_slots,
+        callee_saved_used,
+    }
+}
+
+/// What `--regalloc` prints for a function: its numbered TAC, then every
+/// interval with where its vreg lives.
+pub fn print_allocation(function: &Function, allocation: &Allocation) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "fn {}", function.name);
+    if let Some(linear) = &allocation.linear {
+        out.push_str(&print_numbered(function, linear));
+    }
+    out.push_str("  intervals:\n");
+    for interval in &allocation.intervals {
+        let range = format!("[{}, {}]", interval.start, interval.end);
+        let crosses = if interval.crosses_call {
+            "crosses a call"
+        } else {
+            ""
+        };
+        let place = match allocation.location(interval.vreg) {
+            Location::Reg(reg) => reg.name().to_string(),
+            Location::Spill(slot) => format!("spill slot {slot}"),
+        };
+        let _ = writeln!(
+            out,
+            "    {:<10} {range:<10} {crosses:<15} -> {place}",
+            function.vreg_name(interval.vreg)
+        );
+    }
+    let mut saved = Vec::new();
+    for reg in &allocation.callee_saved_used {
+        saved.push(reg.name());
+    }
+    if saved.is_empty() {
+        saved.push("none");
+    }
+    let _ = writeln!(out, "  callee-saved registers used: {}", saved.join(", "));
+    let _ = writeln!(out, "  spill slots: {}", allocation.spill_slots);
     out
 }
 
@@ -278,6 +515,252 @@ mod tests {
                 "t5 [7, 8]",
             ]
         );
+    }
+
+    /// Every function of `source`, through every -O2 pass.
+    fn optimized_all(source: &str) -> Vec<Function> {
+        let tokens = tokenize(source).unwrap();
+        let mut hir = check_program(&parse_program(&tokens).unwrap()).unwrap();
+        crate::fold::fold_program(&mut hir);
+        let mut functions = lower_program(&hir);
+        for function in &mut functions {
+            cfg::optimize(function);
+            simplify::optimize(function);
+        }
+        functions
+    }
+
+    /// Every test program and example.
+    fn all_programs() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut programs = Vec::new();
+        for dir in ["tests/run", "examples"] {
+            let mut paths = Vec::new();
+            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|ext| ext == "rs") {
+                    paths.push(path);
+                }
+            }
+            paths.sort();
+            for path in paths {
+                let source = std::fs::read_to_string(&path).unwrap();
+                programs.push((path.display().to_string(), source));
+            }
+        }
+        programs
+    }
+
+    /// Checks the allocator's promises for one function:
+    ///
+    /// - Every vreg that appears has a location, and every register used
+    ///   is in the pool.
+    /// - Two intervals that overlap never share a register.
+    /// - Independently of the intervals: at every instruction, the vregs
+    ///   it reads, the one it writes and the ones live after it are in
+    ///   different registers.
+    /// - An interval that crosses a call never gets a caller-saved
+    ///   register.
+    fn check_allocation(function: &Function, allocation: &Allocation, pool: &Pool) {
+        let name = &function.name;
+        let reg_of = |vreg: VReg| match allocation.location(vreg) {
+            Location::Reg(reg) => Some(reg),
+            Location::Spill(_) => None,
+        };
+        for interval in &allocation.intervals {
+            if let Some(reg) = reg_of(interval.vreg) {
+                assert!(
+                    pool.callee_saved.contains(&reg) || pool.caller_saved.contains(&reg),
+                    "{name}: {reg:?} is not in the pool"
+                );
+                if interval.crosses_call {
+                    assert!(
+                        !pool.caller_saved.contains(&reg),
+                        "{name}: {} crosses a call but is in {reg:?}",
+                        function.vreg_name(interval.vreg)
+                    );
+                }
+            }
+        }
+        let intervals = &allocation.intervals;
+        for i in 0..intervals.len() {
+            for j in i + 1..intervals.len() {
+                let (a, b) = (intervals[i], intervals[j]);
+                let overlap = a.start <= b.end && b.start <= a.end;
+                if overlap && reg_of(a.vreg).is_some() && reg_of(a.vreg) == reg_of(b.vreg) {
+                    panic!(
+                        "{name}: {} {a:?} and {} {b:?} share {:?}",
+                        function.vreg_name(a.vreg),
+                        function.vreg_name(b.vreg),
+                        reg_of(a.vreg)
+                    );
+                }
+            }
+        }
+
+        let liveness = liveness::analyze(function);
+        for id in layout(function) {
+            let block = function.block(id);
+            let after = liveness::live_after(function, &liveness, id);
+            for (position, inst) in block.insts.iter().enumerate() {
+                let mut together = after[position].clone();
+                for vreg in cfg::inst_reads(inst) {
+                    together.insert(vreg);
+                }
+                if let Some(dst) = cfg::inst_def(inst) {
+                    together.insert(dst);
+                }
+                let mut seen: Vec<(Reg, VReg)> = Vec::new();
+                for vreg in &together {
+                    let Some(reg) = reg_of(*vreg) else {
+                        continue;
+                    };
+                    for (other_reg, other) in &seen {
+                        assert!(
+                            *other_reg != reg,
+                            "{name}: {} and {} are both live at `{}` and share {reg:?}",
+                            function.vreg_name(*other),
+                            function.vreg_name(*vreg),
+                            tac::print_inst(function, inst)
+                        );
+                    }
+                    seen.push((reg, *vreg));
+                }
+            }
+        }
+    }
+
+    fn pools() -> Vec<Pool> {
+        vec![
+            Pool::full(),
+            Pool {
+                callee_saved: vec![Reg::Rbx],
+                caller_saved: vec![Reg::R10],
+            },
+            Pool {
+                callee_saved: vec![Reg::Rbx, Reg::R12],
+                caller_saved: Vec::new(),
+            },
+            Pool {
+                callee_saved: Vec::new(),
+                caller_saved: vec![Reg::R10],
+            },
+        ]
+    }
+
+    #[test]
+    fn no_two_live_vregs_share_a_register() {
+        let mut spills = 0;
+        for (path, source) in all_programs() {
+            for function in optimized_all(&source) {
+                for pool in pools() {
+                    let allocation = allocate(&function, &pool);
+                    spills += allocation.spill_slots;
+                    let result = std::panic::catch_unwind(|| {
+                        check_allocation(&function, &allocation, &pool)
+                    });
+                    if result.is_err() {
+                        panic!("{path}, pool {pool:?}");
+                    }
+                }
+            }
+        }
+        // The small pools must have forced spills, or the check proved
+        // little.
+        assert!(spills > 50, "only {spills} spills");
+    }
+
+    #[test]
+    fn fib_allocation() {
+        let function = optimized(FIB, "fib");
+        let allocation = allocate(&function, &Pool::full());
+        let printed = print_allocation(&function, &allocation);
+        let expected_tail = "  intervals:
+    n          [0, 6]     crosses a call  -> %rbx
+    t1         [2, 10]    crosses a call  -> %r12
+    t2         [4, 5]                     -> %r10
+    t3         [5, 8]     crosses a call  -> %r13
+    t4         [6, 7]                     -> %r10
+    t5         [7, 8]                     -> %rbx
+  callee-saved registers used: %rbx, %r12, %r13
+  spill slots: 0
+";
+        assert!(printed.ends_with(expected_tail), "{printed}");
+    }
+
+    #[test]
+    fn call_crossing_intervals_never_get_r10() {
+        // a is read after the call to g; x is g's result.
+        let source = "fn g() -> i64 { 1 }\n\
+                      fn f(a: i64) -> i64 { let x = g(); a + x }\n\
+                      fn main() {}";
+        let function = optimized(source, "f");
+        let a = VReg(0);
+        assert_eq!(function.vreg_name(a), "a");
+        let x = VReg(1);
+        assert_eq!(function.vreg_name(x), "x");
+
+        // With only %r10, a must be spilled although %r10 is free when a
+        // starts; x, which crosses nothing, gets it.
+        let only_r10 = Pool {
+            callee_saved: Vec::new(),
+            caller_saved: vec![Reg::R10],
+        };
+        let allocation = allocate(&function, &only_r10);
+        assert_eq!(allocation.location(a), Location::Spill(0));
+        assert_eq!(allocation.location(x), Location::Reg(Reg::R10));
+
+        // With the full pool, a goes to a callee-saved register, and x
+        // still prefers %r10, which costs no save.
+        let allocation = allocate(&function, &Pool::full());
+        assert_eq!(allocation.location(a), Location::Reg(Reg::Rbx));
+        assert_eq!(allocation.location(x), Location::Reg(Reg::R10));
+    }
+
+    #[test]
+    fn spilling_picks_the_interval_that_ends_furthest_away() {
+        // 0 entry: a
+        // 1 x = a + 1      a [0, 4]   x [1, 3]
+        // 2 y = a + 2      y [2, 3]
+        // 3 z = y + x      z [3, 4]
+        // 4 ret = z + a    ret [4, 5]
+        // 5 return ret
+        let source = "fn f(a: i64) -> i64 { let x = a + 1; let y = a + 2; let z = y + x; z + a }\n\
+                      fn main() {}";
+        let function = optimized(source, "f");
+        let two = Pool {
+            callee_saved: vec![Reg::Rbx, Reg::R12],
+            caller_saved: Vec::new(),
+        };
+        let allocation = allocate(&function, &two);
+        let mut assigned = Vec::new();
+        for interval in &allocation.intervals {
+            let place = match allocation.location(interval.vreg) {
+                Location::Reg(reg) => reg.name().to_string(),
+                Location::Spill(slot) => format!("spill {slot}"),
+            };
+            assigned.push(format!(
+                "{} [{}, {}] {place}",
+                function.vreg_name(interval.vreg),
+                interval.start,
+                interval.end
+            ));
+        }
+        // a and x take both registers. At y, a ends furthest (4, against
+        // y's 3), so a is spilled and y takes its register. At z, x and y
+        // both end at 3, before z's 4: z itself is spilled. At ret, x and
+        // y have expired.
+        assert_eq!(
+            assigned,
+            [
+                "a [0, 4] spill 0",
+                "x [1, 3] %r12",
+                "y [2, 3] %rbx",
+                "z [3, 4] spill 1",
+                "ret [4, 5] %rbx",
+            ]
+        );
+        check_allocation(&function, &allocation, &two);
     }
 
     #[test]

@@ -451,3 +451,24 @@ fn liveness_flag_annotates_blocks_and_instructions() {
         "{out}"
     );
 }
+
+#[test]
+fn regalloc_flag_prints_intervals_and_assignments() {
+    let output = ferrite(&["examples/fib.rs", "--regalloc"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.starts_with("fn fib\n   0  entry: n\n      bb0:\n"),
+        "{out}"
+    );
+    assert!(out.contains("   5    t3 = call fib(t2)\n"), "{out}");
+    assert!(
+        out.contains("    n          [0, 6]     crosses a call  -> %rbx\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("    t2         [4, 5]                     -> %r10\n"),
+        "{out}"
+    );
+    assert!(out.contains("fn main\n   0  entry\n"), "{out}");
+}

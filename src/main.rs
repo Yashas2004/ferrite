@@ -25,8 +25,6 @@ mod liveness;
 mod lower;
 mod parser;
 mod peephole;
-// Until the allocator uses them, the intervals are only read by tests.
-#[allow(dead_code)]
 mod regalloc;
 mod simplify;
 mod span;
@@ -71,6 +69,8 @@ Inspection (each stops after its own phase):
   --liveness          print the three-address code with the vregs live
                       into and out of each block, and after each
                       instruction
+  --regalloc          print each function's live intervals and where the
+                      register allocator put each vreg
   --cfg-dot           print each function's control-flow graph, after the
                       -O2 passes, as a Graphviz digraph (render it with
                       `dot -Tsvg`)
@@ -104,6 +104,7 @@ struct Args {
     print_tac: bool,
     print_cfg_dot: bool,
     print_liveness: bool,
+    print_regalloc: bool,
     mode: Mode,
     output: Option<PathBuf>,
     codegen: codegen::Options,
@@ -128,6 +129,7 @@ fn parse_args() -> Result<Args, ExitCode> {
     let mut print_tac = false;
     let mut print_cfg_dot = false;
     let mut print_liveness = false;
+    let mut print_regalloc = false;
     let mut emit_assembly = false;
     let mut run = false;
     let mut output = None;
@@ -143,6 +145,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--tac" => print_tac = true,
             "--cfg-dot" => print_cfg_dot = true,
             "--liveness" => print_liveness = true,
+            "--regalloc" => print_regalloc = true,
             "-S" => emit_assembly = true,
             "--run" => run = true,
             "--debug-checks" | "--check-stack-alignment" => codegen.debug_checks = true,
@@ -194,6 +197,7 @@ fn parse_args() -> Result<Args, ExitCode> {
         print_tac,
         print_cfg_dot,
         print_liveness,
+        print_regalloc,
         mode,
         output,
         codegen,
@@ -274,7 +278,7 @@ fn compile(args: &Args) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if args.print_tac || args.print_cfg_dot || args.print_liveness {
+    if args.print_tac || args.print_cfg_dot || args.print_liveness || args.print_regalloc {
         // The TAC as `-O2` would use it, whatever the `-O` level.
         let functions = middle_end(&mut hir, path, &source);
         if args.print_tac {
@@ -296,6 +300,17 @@ fn compile(args: &Args) -> ExitCode {
                 }
                 first = false;
                 print!("{}", liveness::print_function(function));
+            }
+        }
+        if args.print_regalloc {
+            let mut first = true;
+            for function in &functions {
+                if !first {
+                    println!();
+                }
+                first = false;
+                let allocation = regalloc::allocate(function, &regalloc::Pool::full());
+                print!("{}", regalloc::print_allocation(function, &allocation));
             }
         }
         if args.print_cfg_dot {
