@@ -389,19 +389,16 @@ bb2:  # preds: bb0
   t3 = call fib(t2)
   t4 = n - 2
   t5 = call fib(t4)
-  t6 = t3 + t5
-  t1 = t6
+  t1 = t3 + t5
   jump bb3
 
 bb3:  # preds: bb1, bb2
-  ret = t1
-  return ret
+  return t1
 
 fn main()
 
 bb0:  # entry
-  t1 = call fib(10)
-  ret = t1
+  ret = call fib(10)
   return ret
 ";
     assert_eq!(stdout(&output), expected);
