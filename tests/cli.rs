@@ -472,3 +472,55 @@ fn regalloc_flag_prints_intervals_and_assignments() {
     );
     assert!(out.contains("fn main\n   0  entry\n"), "{out}");
 }
+
+#[test]
+fn canaries_catch_a_clobbered_callee_saved_register() {
+    let dir = scratch_dir("canaries_catch_a_clobbered_callee_saved_register");
+    let asm_path = dir.join("fib.s");
+    let output = ferrite(&[
+        "examples/fib.rs",
+        "-O2",
+        "--debug-checks",
+        "-S",
+        "-o",
+        asm_path.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let asm = std::fs::read_to_string(&asm_path).unwrap();
+
+    // Untouched, the program exits normally; with main overwriting %r14
+    // and never restoring it, `_start` must notice.
+    let clobbered = asm.replace("_fe_main:\n", "_fe_main:\n    movq $0, %r14\n");
+    assert_ne!(clobbered, asm);
+    for (name, text, status, stderr_text) in [
+        ("ok", &asm, 55, ""),
+        (
+            "clobbered",
+            &clobbered,
+            101,
+            "thread 'main' panicked: callee-saved register clobbered\n",
+        ),
+    ] {
+        let source = dir.join(format!("{name}.s"));
+        let object = dir.join(format!("{name}.o"));
+        let executable = dir.join(name);
+        std::fs::write(&source, text).unwrap();
+        let assembled = Command::new("as")
+            .args(["--64", "-o"])
+            .arg(&object)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(assembled.success());
+        let linked = Command::new("ld")
+            .arg("-o")
+            .arg(&executable)
+            .arg(&object)
+            .status()
+            .unwrap();
+        assert!(linked.success());
+        let run = Command::new(&executable).output().unwrap();
+        assert_eq!(run.status.code(), Some(status), "{name}");
+        assert_eq!(String::from_utf8_lossy(&run.stderr), stderr_text, "{name}");
+    }
+}

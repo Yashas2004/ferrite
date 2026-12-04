@@ -17,7 +17,8 @@
 //! must meet its expectation in each, with identical exit statuses and
 //! panic messages: a differential test of the optimizers and the register
 //! allocator. Programs are compiled with `--debug-checks`, so a misaligned
-//! call or a read from a dead frame fails loudly.
+//! call, a read from a dead frame or a clobbered callee-saved register
+//! fails loudly.
 //!
 //! The next lines may state warnings that every configuration but `-O0`
 //! must print, one per line:

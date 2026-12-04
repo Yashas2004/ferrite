@@ -68,7 +68,13 @@ pub struct Options {
     ///   with `0xDEADBEEFDEADBEEF`. Code that reads a dead frame (say, a
     ///   caller reading a struct through an address into its callee's
     ///   frame) then gets garbage instead of the value that happened to
-    ///   still be there.
+    ///   still be there. (The registers a function saves in its frame are
+    ///   spared, so that they can still be restored.)
+    /// - Before `_start` calls main, put a distinct canary value in each
+    ///   callee-saved register the allocator uses (%rbx, %r12-%r15), and
+    ///   panic with "callee-saved register clobbered" if any differs once
+    ///   main returns. A function that uses one without saving and
+    ///   restoring it is then caught.
     pub debug_checks: bool,
     /// 0: plain stack-machine code. 1: also use immediate and memory
     /// operands, fuse compares into branches, and run the peephole pass.
@@ -136,6 +142,7 @@ pub enum Panic {
     DivideOverflow,
     RemainderOverflow,
     MisalignedStack,
+    CalleeSavedClobbered,
 }
 
 impl Panic {
@@ -147,6 +154,7 @@ impl Panic {
             Panic::DivideOverflow => "attempt to divide with overflow",
             Panic::RemainderOverflow => "attempt to calculate the remainder with overflow",
             Panic::MisalignedStack => "misaligned stack",
+            Panic::CalleeSavedClobbered => "callee-saved register clobbered",
         }
     }
 
@@ -159,6 +167,7 @@ impl Panic {
             Panic::DivideOverflow => "divide_overflow",
             Panic::RemainderOverflow => "remainder_overflow",
             Panic::MisalignedStack => "misaligned_stack",
+            Panic::CalleeSavedClobbered => "callee_saved_clobbered",
         }
     }
 }
@@ -546,7 +555,23 @@ impl<'a> Codegen<'a> {
             Inst::And(imm(-16), reg(Reg::Rsp)),
             "align the stack for the call",
         );
+        if self.options.debug_checks {
+            for (register, canary) in CANARIES {
+                self.emit_with(
+                    Inst::Movabs(Operand::Hex(canary), register),
+                    "canary: main must preserve it",
+                );
+            }
+        }
         self.emit(Inst::Call("_fe_main".to_string()));
+        if self.options.debug_checks {
+            // %r11 is free here; %rax holds main's result.
+            for (register, canary) in CANARIES {
+                self.emit(Inst::Movabs(Operand::Hex(canary), Reg::R11));
+                self.emit(Inst::Cmp(reg(Reg::R11), reg(register)));
+                self.emit_panic_jump(Cond::Ne, Panic::CalleeSavedClobbered);
+            }
+        }
         if main_returns_unit {
             self.emit_with(
                 Inst::Xor(reg(Reg::Rdi), reg(Reg::Rdi)),
@@ -1456,6 +1481,16 @@ fn fits_in_32_bits(value: i64) -> bool {
 /// System V integer argument registers, in order.
 const ARG_REGISTERS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
 
+/// With `--debug-checks`, `_start` puts these in the callee-saved
+/// registers before calling main, and checks them after.
+const CANARIES: [(Reg, u64); 5] = [
+    (Reg::Rbx, 0xCA11_EE5A_7ED0_00B0),
+    (Reg::R12, 0xCA11_EE5A_7ED0_0012),
+    (Reg::R13, 0xCA11_EE5A_7ED0_0013),
+    (Reg::R14, 0xCA11_EE5A_7ED0_0014),
+    (Reg::R15, 0xCA11_EE5A_7ED0_0015),
+];
+
 /// What `--debug-checks` fills dead frames with.
 const POISON: u64 = 0xDEAD_BEEF_DEAD_BEEF;
 
@@ -1625,6 +1660,29 @@ mod tests {
         // Without the option, neither check is emitted.
         assert!(!asm(source).contains("0xdeadbeef"));
         assert!(!asm(source).contains("testq $15"));
+    }
+
+    #[test]
+    fn debug_checks_put_canaries_in_callee_saved_registers() {
+        let source = "fn main() -> i64 { 3 }";
+        let tokens = tokenize(source).unwrap();
+        let hir = check_program(&parse_program(&tokens).unwrap()).unwrap();
+        let options = Options {
+            debug_checks: true,
+            ..Options::default()
+        };
+        let out = generate(&hir, source, options).unwrap();
+        for (register, canary) in CANARIES {
+            let set = format!("movabsq ${canary:#x}, {}", register.name());
+            assert!(out.contains(&set), "{set}\n{out}");
+            let check = format!(
+                "    movabsq ${canary:#x}, %r11\n    cmpq %r11, {}\n    jne .L.panic.callee_saved_clobbered\n",
+                register.name()
+            );
+            assert!(out.contains(&check), "{check}\n{out}");
+        }
+        assert!(out.contains(".L.msg.callee_saved_clobbered:"));
+        assert!(!asm(source).contains("callee_saved"));
     }
 
     #[test]
