@@ -22,15 +22,6 @@ pub enum Item {
     Struct(StructDecl),
 }
 
-impl Item {
-    pub fn span(&self) -> Span {
-        match self {
-            Item::Fn(decl) => decl.span,
-            Item::Struct(decl) => decl.span,
-        }
-    }
-}
-
 /// An identifier together with where it appears.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Name {
