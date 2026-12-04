@@ -10,6 +10,7 @@ mod driver;
 mod error;
 mod hir;
 mod hir_printer;
+mod layout;
 mod lexer;
 mod parser;
 mod span;
@@ -37,6 +38,7 @@ Inspection (each stops after its own phase):
   --tokens            print the token stream
   --ast               print the syntax tree
   --hir               print the type-checked tree
+  --layout            print the memory layout of every struct
 
 Debugging:
   --check-stack-alignment
@@ -62,6 +64,7 @@ struct Args {
     print_tokens: bool,
     print_ast: bool,
     print_hir: bool,
+    print_layout: bool,
     mode: Mode,
     output: Option<PathBuf>,
     codegen: codegen::Options,
@@ -82,6 +85,7 @@ fn parse_args() -> Result<Args, ExitCode> {
     let mut print_tokens = false;
     let mut print_ast = false;
     let mut print_hir = false;
+    let mut print_layout = false;
     let mut emit_assembly = false;
     let mut run = false;
     let mut output = None;
@@ -93,6 +97,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--tokens" => print_tokens = true,
             "--ast" => print_ast = true,
             "--hir" => print_hir = true,
+            "--layout" => print_layout = true,
             "-S" => emit_assembly = true,
             "--run" => run = true,
             "--check-stack-alignment" => codegen.check_stack_alignment = true,
@@ -137,6 +142,7 @@ fn parse_args() -> Result<Args, ExitCode> {
         print_tokens,
         print_ast,
         print_hir,
+        print_layout,
         mode,
         output,
         codegen,
@@ -178,7 +184,7 @@ fn compile(args: &Args) -> ExitCode {
         }
         // `--tokens` on its own is a lexer debugging aid: stop before
         // parsing, so it still works on files the parser rejects.
-        if !args.print_ast && !args.print_hir {
+        if !args.print_ast && !args.print_hir && !args.print_layout {
             return ExitCode::SUCCESS;
         }
     }
@@ -194,7 +200,7 @@ fn compile(args: &Args) -> ExitCode {
     if args.print_ast {
         print!("{}", ast_printer::print_program(&program, &source));
         // Likewise, `--ast` alone works on files that fail type checking.
-        if !args.print_hir {
+        if !args.print_hir && !args.print_layout {
             return ExitCode::SUCCESS;
         }
     }
@@ -207,8 +213,13 @@ fn compile(args: &Args) -> ExitCode {
         }
     };
 
-    if args.print_hir {
-        print!("{}", hir_printer::print_program(&hir, &source));
+    if args.print_hir || args.print_layout {
+        if args.print_hir {
+            print!("{}", hir_printer::print_program(&hir, &source));
+        }
+        if args.print_layout {
+            print!("{}", layout::Layouts::compute(&hir).describe(&hir));
+        }
         return ExitCode::SUCCESS;
     }
 
