@@ -714,3 +714,99 @@ fn escape(text: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::tokenize;
+    use crate::parser::parse_program;
+    use crate::typeck::check_program;
+
+    fn compile(source: &str) -> Result<String, CompileError> {
+        let tokens = tokenize(source).unwrap();
+        let ast = parse_program(&tokens).unwrap();
+        let hir = check_program(&ast).unwrap();
+        generate(&hir, source, Options::default())
+    }
+
+    fn asm(source: &str) -> String {
+        compile(source).expect("codegen should succeed")
+    }
+
+    #[test]
+    fn functions_are_mangled() {
+        let out = asm("fn start() {}\nfn main() { start() }");
+        assert!(out.contains("\n_fe_start:\n"));
+        assert!(out.contains("call _fe_start\n"));
+        assert!(out.contains("\n_start:\n"));
+        assert!(out.contains("\n_fe.panic:\n"));
+    }
+
+    #[test]
+    fn every_label_is_defined_once() {
+        let out = asm(include_str!("../tests/run/nested_if.rs"));
+        let mut labels: Vec<&str> = Vec::new();
+        for line in out.lines() {
+            if let Some(label) = line.strip_suffix(':') {
+                assert!(!labels.contains(&label), "label {label} defined twice");
+                labels.push(label);
+            }
+        }
+        assert!(labels.len() > 10);
+    }
+
+    #[test]
+    fn panic_stubs_are_emitted_only_when_used() {
+        let out = asm("fn main() -> i64 { 1 + 2 }");
+        assert!(!out.contains(".L.panic.divide_by_zero"));
+        let out = asm("fn main() -> i64 { 7 / 2 }");
+        assert!(out.contains("\n.L.panic.divide_by_zero:\n"));
+        assert!(out.contains("\n.L.panic.divide_overflow:\n"));
+        assert!(!out.contains(".L.panic.remainder_by_zero"));
+        assert!(out.contains(".ascii \"attempt to divide by zero\""));
+    }
+
+    #[test]
+    fn large_immediates_use_movabs() {
+        let out = asm("fn main() -> i64 { let a = 2147483647; let b = 2147483648; 0 }");
+        assert!(out.contains("movq $2147483647, %rax"));
+        assert!(out.contains("movabsq $2147483648, %rax"));
+    }
+
+    #[test]
+    fn unit_main_exits_with_zero() {
+        let out = asm("fn main() {}");
+        assert!(out.contains("xorq %rdi, %rdi"));
+        let out = asm("fn main() -> i64 { 3 }");
+        assert!(out.contains("andq $0xff, %rdi"));
+    }
+
+    #[test]
+    fn frame_size_is_rounded_to_16_bytes() {
+        let out = asm("fn main() { let a = 1; }");
+        assert!(out.contains("subq $16, %rsp"));
+        let out = asm("fn main() { let a = 1; let b = 2; let c = 3; }");
+        assert!(out.contains("subq $32, %rsp"));
+        let out = asm("fn main() {}");
+        assert!(!out.contains("subq $0"));
+    }
+
+    #[test]
+    fn source_comments_and_signatures() {
+        let out = asm("fn add(a: i64, b: bool) -> i64 {\n    a\n}\nfn main() {}");
+        assert!(out.contains("# fn add(a: i64, b: bool) -> i64\n"));
+        assert!(out.contains("    # 2:5: a\n"));
+    }
+
+    #[test]
+    fn structs_are_rejected_at_the_first_struct_value() {
+        let source = "struct P { x: i64 }\nfn main() -> i64 { let p = P { x: 1 }; 0 }";
+        let err = compile(source).unwrap_err();
+        assert_eq!(
+            err.message,
+            "structs are not supported by codegen yet (phase 5)"
+        );
+        // The local `p`.
+        assert_eq!(err.span, Span::new(43, 44));
+    }
+}

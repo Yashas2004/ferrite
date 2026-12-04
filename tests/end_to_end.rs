@@ -165,7 +165,12 @@ fn describe_status(status: Option<i32>) -> String {
 fn executable_path(source: &Path) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("end_to_end");
     fs::create_dir_all(&dir).expect("can create the output directory");
-    let parent = source.parent().unwrap().file_name().unwrap().to_string_lossy();
+    let parent = source
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy();
     let stem = source.file_stem().unwrap().to_string_lossy();
     dir.join(format!("{parent}-{stem}"))
 }

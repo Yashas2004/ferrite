@@ -210,3 +210,106 @@ fn fib_hir_snapshot() {
     let expected = include_str!("fixtures/fib.hir");
     assert_eq!(stdout(&output), expected);
 }
+
+/// A scratch directory for one test, inside Cargo's temporary directory.
+fn scratch_dir(test: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("cli")
+        .join(test);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn dash_s_writes_assembly_next_to_the_source() {
+    let dir = scratch_dir("dash_s_default");
+    let source = dir.join("fib.rs");
+    std::fs::copy("examples/fib.rs", &source).unwrap();
+    let output = ferrite(&[source.to_str().unwrap(), "-S"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+    let asm = std::fs::read_to_string(dir.join("fib.s")).unwrap();
+    assert!(asm.contains("\n_start:\n"));
+    assert!(asm.contains("\n_fe_main:\n"));
+    assert!(asm.contains("\n_fe_fib:\n"));
+    assert!(asm.contains("# fn fib(n: i64) -> i64\n"));
+}
+
+#[test]
+fn dash_s_with_dash_o_writes_to_that_path() {
+    let dir = scratch_dir("dash_s_output");
+    let target = dir.join("out.s");
+    let output = ferrite(&["examples/gcd.rs", "-S", "-o", target.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        std::fs::read_to_string(&target)
+            .unwrap()
+            .contains("\n_fe_gcd:\n")
+    );
+}
+
+#[test]
+fn dash_o_builds_an_executable() {
+    let dir = scratch_dir("dash_o");
+    let executable = dir.join("gcd");
+    let output = ferrite(&["examples/gcd.rs", "-o", executable.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let status = Command::new(&executable).status().unwrap();
+    assert_eq!(status.code(), Some(21));
+}
+
+#[test]
+fn run_reports_and_returns_the_exit_status() {
+    let output = ferrite(&["examples/fib.rs", "--run"]);
+    assert_eq!(output.status.code(), Some(55));
+    assert_eq!(stdout(&output), "exit status: 55\n");
+}
+
+#[test]
+fn run_shows_panics() {
+    let output = ferrite(&["tests/run/divide_by_zero.rs", "--run"]);
+    assert_eq!(output.status.code(), Some(101));
+    assert_eq!(stdout(&output), "exit status: 101\n");
+    assert_eq!(
+        stderr(&output),
+        "thread 'main' panicked: attempt to divide by zero\n"
+    );
+}
+
+#[test]
+fn dash_s_and_run_cannot_be_combined() {
+    let output = ferrite(&["examples/fib.rs", "-S", "--run"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).starts_with("error: `-S` and `--run` cannot be combined\n"));
+}
+
+#[test]
+fn refuses_to_overwrite_the_source() {
+    let dir = scratch_dir("overwrite");
+    let source = dir.join("prog.rs");
+    std::fs::copy("examples/fib.rs", &source).unwrap();
+    let path = source.to_str().unwrap();
+    let output = ferrite(&[path, "-S", "-o", path]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("refusing to overwrite the source file"));
+    assert_eq!(
+        std::fs::read_to_string(&source).unwrap(),
+        std::fs::read_to_string("examples/fib.rs").unwrap()
+    );
+}
+
+#[test]
+fn codegen_errors_are_rendered() {
+    let output = ferrite(&["examples/point.rs", "--run"]);
+    assert_eq!(output.status.code(), Some(1));
+    let expected_start = "\
+error: structs are not supported by codegen yet (phase 5)
+ --> examples/point.rs:9:8
+";
+    assert!(
+        stderr(&output).starts_with(expected_start),
+        "{}",
+        stderr(&output)
+    );
+}
