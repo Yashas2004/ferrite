@@ -6,6 +6,11 @@
 //! - Every expression leaves its value in `%rax`. A `bool` is 0 or 1. A `()`
 //!   leaves `%rax` unspecified. An expression of type `!` never falls through
 //!   to the code after it.
+//! - A struct-typed expression leaves the ADDRESS of the struct's bytes in
+//!   `%rax`: a local's slot, a temp, or a field inside one of those. Whoever
+//!   uses the value copies the bytes right away (into a local, a temp, a
+//!   field or the caller's result), so the address is never kept while
+//!   other code runs.
 //! - Temporaries are pushed on the machine stack. `depth` counts the 8-byte
 //!   pushes made since the prologue, so stack alignment is always known.
 //! - Every local (parameters included) has its own slot in the frame, as
@@ -613,10 +618,6 @@ impl<'a> Codegen<'a> {
     // ---- Expressions --------------------------------------------------
 
     fn expr(&mut self, expr: &Expr) -> Result<(), CompileError> {
-        if let Ty::Struct(_) = expr.ty {
-            return Err(self.struct_error(expr.span));
-        }
-
         match &expr.kind {
             ExprKind::IntLit(value) => self.load_immediate(*value),
             ExprKind::BoolLit(value) => {
@@ -625,8 +626,10 @@ impl<'a> Codegen<'a> {
             }
             ExprKind::UnitLit => {}
             ExprKind::Local(id) => {
-                if !self.is_zero_sized(expr.ty) {
-                    let slot = self.slot(*id);
+                let slot = self.slot(*id);
+                if let Ty::Struct(_) = expr.ty {
+                    self.emit(&format!("leaq {slot}, %rax"));
+                } else if !self.is_zero_sized(expr.ty) {
                     self.emit(&format!("movq {slot}, %rax"));
                 }
             }
@@ -648,6 +651,9 @@ impl<'a> Codegen<'a> {
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs)?,
+            ExprKind::Assign { target, value } if matches!(value.ty, Ty::Struct(_)) => {
+                return Err(self.struct_error(target.span));
+            }
             ExprKind::Assign { target, value } => match &target.kind {
                 ExprKind::Local(id) => {
                     self.expr(value)?;
@@ -702,18 +708,91 @@ impl<'a> Codegen<'a> {
                 }
                 self.emit(&format!("jmp {end}"));
             }
-            ExprKind::Field { base, .. } => {
-                // The base of a field access is always a struct.
-                return Err(self.struct_error(base.span));
+            ExprKind::Field { base, index } => {
+                // The base leaves the struct's address in %rax.
+                self.expr(base)?;
+                let Ty::Struct(id) = base.ty else {
+                    unreachable!("typeck allows field access only on structs");
+                };
+                let offset = self.layouts.of(id).offsets[*index];
+                let name = &self.program.structs[id.0].fields[*index].name;
+                let access = if let Ty::Struct(_) = expr.ty {
+                    // A struct field: its address.
+                    format!("leaq {offset}(%rax), %rax")
+                } else if self.is_zero_sized(expr.ty) {
+                    String::new()
+                } else {
+                    format!("movq {offset}(%rax), %rax")
+                };
+                if !access.is_empty() {
+                    self.emit(&format!("{access:<27}# .{name}"));
+                }
             }
-            ExprKind::StructLit { .. } => {
-                // Phase 5 note: evaluate the field values in `eval_order`
-                // (the order they were written), not in declaration order,
-                // since they can have effects.
-                unreachable!("struct literals have a struct type, rejected above");
+            ExprKind::StructLit {
+                id,
+                fields,
+                eval_order,
+            } => {
+                let temp = self.frame.value_temps[&(expr as *const Expr)];
+                let offsets = self.layouts.of(*id).offsets.clone();
+                // Evaluate the fields in the order they were written, not in
+                // declaration order: field values can have effects, e.g.
+                // `P { y: { n = n + 1; n }, x: n }`.
+                for &index in eval_order {
+                    let value = &fields[index];
+                    self.expr(value)?;
+                    let name = &self.program.structs[id.0].fields[index].name;
+                    let what = format!(".{name}");
+                    self.store_rax(value.ty, "%rbp", temp + offsets[index] as i64, &what);
+                }
+                let name = &self.program.structs[id.0].name;
+                let lea = format!("leaq {temp}(%rbp), %rax");
+                self.emit(&format!("{lea:<27}# the {name} literal"));
             }
         }
         Ok(())
+    }
+
+    /// Stores the value in %rax, of type `ty`, at `offset(base)`. For a
+    /// struct, %rax holds its address and the bytes are copied. Zero-sized
+    /// values store nothing. `what` names the destination in a comment.
+    fn store_rax(&mut self, ty: Ty, base: &str, offset: i64, what: &str) {
+        if let Ty::Struct(_) = ty {
+            let size = self.layouts.size_of(ty);
+            self.copy(size, "%rax", 0, base, offset, what);
+        } else if !self.is_zero_sized(ty) {
+            let store = format!("movq %rax, {offset}({base})");
+            self.emit(&format!("{store:<27}# {what}"));
+        }
+    }
+
+    /// Copies `size` bytes from `src_offset(src)` to `dst_offset(dst)`, as
+    /// an unrolled sequence of 8-byte moves through %r11. Every size is a
+    /// multiple of 8. A size of 0 emits nothing. `what` names the
+    /// destination in a comment.
+    ///
+    /// %r11 is used because it is neither an argument register nor %rax,
+    /// so a copy never clobbers a value still needed around it.
+    fn copy(
+        &mut self,
+        size: usize,
+        src: &str,
+        src_offset: i64,
+        dst: &str,
+        dst_offset: i64,
+        what: &str,
+    ) {
+        if size == 0 {
+            return;
+        }
+        self.emit(&format!("# copy {size} bytes to {what}"));
+        let mut done = 0;
+        while done < size {
+            let step = done as i64;
+            self.emit(&format!("movq {}({src}), %r11", src_offset + step));
+            self.emit(&format!("movq %r11, {}({dst})", dst_offset + step));
+            done += 8;
+        }
     }
 
     /// `if cond { then } else { otherwise }`. Whichever branch runs leaves
@@ -760,6 +839,14 @@ impl<'a> Codegen<'a> {
     /// `call`. The result comes back in %rax.
     fn call(&mut self, func: FnId, args: &[Expr]) -> Result<(), CompileError> {
         let name = self.program.fns[func.0].name.clone();
+        for arg in args {
+            if let Ty::Struct(_) = arg.ty {
+                return Err(self.struct_error(arg.span));
+            }
+        }
+        if let Ty::Struct(_) = self.program.fns[func.0].ret_ty {
+            return Err(self.struct_error(self.program.fns[func.0].span));
+        }
         let count = args.len();
         let stack_args = count.saturating_sub(ARG_REGISTERS.len());
 
