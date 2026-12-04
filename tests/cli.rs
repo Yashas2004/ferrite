@@ -308,3 +308,49 @@ fn struct_examples_run() {
     assert_eq!(stdout(&output), "exit status: 60\n");
     assert_eq!(output.status.code(), Some(60));
 }
+
+#[test]
+fn o0_is_the_default() {
+    let dir = scratch_dir("o0_is_the_default");
+    let default = dir.join("default.s");
+    let o0 = dir.join("o0.s");
+    let o1 = dir.join("o1.s");
+    for (flag, path) in [(None, &default), (Some("-O0"), &o0), (Some("-O1"), &o1)] {
+        let mut args = vec!["examples/primes.rs", "-S", "-o", path.to_str().unwrap()];
+        if let Some(flag) = flag {
+            args.push(flag);
+        }
+        let output = ferrite(&args);
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
+    let read = |path: &std::path::PathBuf| std::fs::read_to_string(path).unwrap();
+    assert_eq!(read(&default), read(&o0));
+    assert_ne!(read(&default), read(&o1));
+    // -O is the same as -O1.
+    let o = dir.join("o.s");
+    let output = ferrite(&["examples/primes.rs", "-S", "-o", o.to_str().unwrap(), "-O"]);
+    assert!(output.status.success());
+    assert_eq!(read(&o), read(&o1));
+}
+
+#[test]
+fn o1_warns_about_a_division_that_always_panics() {
+    let output = ferrite(&["tests/run/opt_literal_divide_by_zero.rs", "-O", "--run"]);
+    let expected_start = "\
+warning: this operation will panic at runtime
+ --> tests/run/opt_literal_divide_by_zero.rs:9:9
+  |
+9 |     a + 7 / (3 - 3)
+  |         ^^^^^^^^^^^
+  = note: attempt to divide by zero
+thread 'main' panicked: attempt to divide by zero
+";
+    assert_eq!(stderr(&output), expected_start);
+    assert_eq!(stdout(&output), "exit status: 101\n");
+    // No folding at -O0, so no warning.
+    let output = ferrite(&["tests/run/opt_literal_divide_by_zero.rs", "--run"]);
+    assert_eq!(
+        stderr(&output),
+        "thread 'main' panicked: attempt to divide by zero\n"
+    );
+}
