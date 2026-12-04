@@ -67,6 +67,11 @@ pub struct Options {
     ///   frame) then gets garbage instead of the value that happened to
     ///   still be there.
     pub debug_checks: bool,
+    /// 0: plain stack-machine code. 1: also use immediate and memory
+    /// operands, fuse compares into branches, and run the peephole pass.
+    /// (Constant folding, the other part of `-O1`, runs on the HIR before
+    /// code generation; see `fold.rs`.)
+    pub opt_level: u8,
 }
 
 /// Generates the assembly for a whole program.
@@ -1336,7 +1341,10 @@ mod tests {
         let source = "fn main() -> i64 { let a = 1; let b = 2; let c = 3; a }";
         let tokens = tokenize(source).unwrap();
         let hir = check_program(&parse_program(&tokens).unwrap()).unwrap();
-        let options = Options { debug_checks: true };
+        let options = Options {
+            debug_checks: true,
+            ..Options::default()
+        };
         let out = generate(&hir, source, options).unwrap();
         // 3 locals: a 32-byte frame, poisoned word by word after the body.
         let expected = "\

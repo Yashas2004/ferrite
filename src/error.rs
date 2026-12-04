@@ -4,9 +4,11 @@ use std::fmt;
 
 use crate::span::{LineIndex, Span};
 
-/// An error found while compiling, pointing at the source that caused it.
+/// A diagnostic found while compiling, pointing at the source that caused
+/// it. Most are errors, which stop compilation; warnings don't.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileError {
+    pub severity: Severity,
     pub message: String,
     pub span: Span,
     /// Secondary locations that explain the error, such as where an
@@ -14,6 +16,12 @@ pub struct CompileError {
     pub labels: Vec<Label>,
     /// Extra lines without a location, rendered as `= note: ...`.
     pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
 }
 
 /// A secondary location attached to an error.
@@ -35,11 +43,19 @@ pub enum LabelKind {
 impl CompileError {
     pub fn new(message: impl Into<String>, span: Span) -> CompileError {
         CompileError {
+            severity: Severity::Error,
             message: message.into(),
             span,
             labels: Vec::new(),
             notes: Vec::new(),
         }
+    }
+
+    /// A warning: rendered like an error, but compilation goes on.
+    pub fn warning(message: impl Into<String>, span: Span) -> CompileError {
+        let mut warning = CompileError::new(message, span);
+        warning.severity = Severity::Warning;
+        warning
     }
 
     /// Adds a `note:` pointing at `span`.
@@ -85,7 +101,8 @@ impl CompileError {
     ///   = note: some extra explanation
     /// ```
     ///
-    /// The main location is underlined with `^`, labels with `-`. A span
+    /// A warning starts with `warning:` instead of `error:`. The main
+    /// location is underlined with `^`, labels with `-`. A span
     /// that runs past the end of its first line is underlined only up to the
     /// end of that line. An empty span still gets a single marker.
     pub fn render(&self, filename: &str, source: &str) -> String {
@@ -103,7 +120,11 @@ impl CompileError {
         let gutter = " ".repeat(widest_line.to_string().len());
 
         let mut out = String::new();
-        out.push_str(&format!("error: {}\n", self.message));
+        let prefix = match self.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        out.push_str(&format!("{prefix}: {}\n", self.message));
         render_snippet(&mut out, &index, source, filename, &gutter, self.span, '^');
 
         if !self.labels.is_empty() {
@@ -266,6 +287,23 @@ help: a suggestion
         let rendered = error.render("g.rs", &source);
         assert!(rendered.contains("\n 1 | a\n"));
         assert!(rendered.contains("\n11 | b\n"));
+    }
+
+    #[test]
+    fn warnings_render_with_their_own_prefix() {
+        let source = "fn main() -> i64 { 1 / 0 }";
+        let warning =
+            CompileError::warning("this operation will panic at runtime", Span::new(19, 24))
+                .with_note("attempt to divide by zero");
+        let expected = "\
+warning: this operation will panic at runtime
+ --> w.rs:1:20
+  |
+1 | fn main() -> i64 { 1 / 0 }
+  |                    ^^^^^
+  = note: attempt to divide by zero
+";
+        assert_eq!(warning.render("w.rs", source), expected);
     }
 
     #[test]

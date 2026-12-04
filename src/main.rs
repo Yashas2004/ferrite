@@ -9,6 +9,7 @@ mod ast_printer;
 mod codegen;
 mod driver;
 mod error;
+mod fold;
 mod hir;
 mod hir_printer;
 mod layout;
@@ -34,6 +35,12 @@ Output:
   -o <path>           compile to an executable at <path>
   --run               compile to a temporary executable, run it, and exit
                       with its exit status
+
+Optimization:
+  -O, -O1             optimize: fold constants, use immediate and memory
+                      operands, fuse compares into branches, and clean up
+                      the instructions with a peephole pass
+  -O0                 don't optimize (the default)
 
 Inspection (each stops after its own phase):
   --tokens            print the token stream
@@ -103,6 +110,8 @@ fn parse_args() -> Result<Args, ExitCode> {
             "-S" => emit_assembly = true,
             "--run" => run = true,
             "--debug-checks" | "--check-stack-alignment" => codegen.debug_checks = true,
+            "-O" | "-O1" => codegen.opt_level = 1,
+            "-O0" => codegen.opt_level = 0,
             "-o" => match args.next() {
                 Some(value) => output = Some(PathBuf::from(value)),
                 None => return Err(usage_error("`-o` needs a path")),
@@ -207,7 +216,7 @@ fn compile(args: &Args) -> ExitCode {
         }
     }
 
-    let hir = match typeck::check_program(&program) {
+    let mut hir = match typeck::check_program(&program) {
         Ok(hir) => hir,
         Err(err) => {
             eprint!("{}", err.render(path, &source));
@@ -230,6 +239,13 @@ fn compile(args: &Args) -> ExitCode {
         let noun = if count == 1 { "item" } else { "items" };
         println!("type-checked {count} {noun} OK");
         return ExitCode::SUCCESS;
+    }
+
+    if args.codegen.opt_level >= 1 {
+        // Warnings don't stop compilation.
+        for warning in fold::fold_program(&mut hir) {
+            eprint!("{}", warning.render(path, &source));
+        }
     }
 
     let asm = match codegen::generate(&hir, &source, args.codegen) {

@@ -283,6 +283,7 @@ src/
   types.rs        Ty, the semantic types
   hir.rs          the typed tree: resolved locals, functions, fields and structs
   typeck.rs       name resolution and type checking (AST -> HIR), with its unit tests
+  fold.rs         -O1: constant folding on the HIR
   hir_printer.rs  the tree printed by --hir
   layout.rs       struct sizes and field offsets, and the --layout output
   asm.rs          the instruction IR (Inst, Operand) and the AT&T emitter
