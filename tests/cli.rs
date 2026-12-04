@@ -424,3 +424,17 @@ fn o2_runs_the_examples() {
         );
     }
 }
+
+#[test]
+fn cfg_dot_prints_a_digraph_per_function() {
+    let output = ferrite(&["examples/fib.rs", "--cfg-dot"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.starts_with("digraph \"fib\" {\n"), "{out}");
+    assert_eq!(out.matches("digraph ").count(), 2, "{out}");
+    assert!(out.contains("digraph \"main\" {\n"), "{out}");
+    assert!(out.contains("  bb0 -> bb1 [label=\"then\"];\n"), "{out}");
+    assert!(out.contains("  bb0 -> bb2 [label=\"else\"];\n"), "{out}");
+    assert!(out.contains("  bb1 -> bb3;\n"), "{out}");
+    assert!(out.contains("branch n < 2 then bb1 else bb2\\l"), "{out}");
+}

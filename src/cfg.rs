@@ -273,6 +273,76 @@ pub fn optimize(function: &mut Function) -> Vec<CompileError> {
     warnings
 }
 
+// ---- Graphviz ------------------------------------------------------------
+
+/// The function's CFG as a Graphviz digraph: one box per block, holding
+/// its TAC, and one edge per jump, labelled `then`/`else` for a branch.
+/// Render with `dot -Tsvg`.
+pub fn to_dot(function: &Function) -> String {
+    let preds = analyze(function).preds;
+    let mut out = String::new();
+    out.push_str(&format!("digraph \"{}\" {{\n", dot_escape(&function.name)));
+    out.push_str("  node [shape=box, fontname=\"monospace\"];\n");
+    for index in 0..function.blocks.len() {
+        let id = BlockId(index as u32);
+        let block = function.block(id);
+        // `\l` ends a left-justified line.
+        let mut label = dot_escape(tac::block_header(function, id, &preds).trim_end());
+        label.push_str("\\l");
+        for inst in &block.insts {
+            label.push_str(&dot_escape(&format!(
+                "  {}",
+                tac::print_inst(function, inst)
+            )));
+            label.push_str("\\l");
+        }
+        if let Some(term) = &block.term {
+            label.push_str(&dot_escape(&format!(
+                "  {}",
+                tac::print_term(function, term)
+            )));
+            label.push_str("\\l");
+        }
+        out.push_str(&format!("  bb{index} [label=\"{label}\"];\n"));
+    }
+    for index in 0..function.blocks.len() {
+        match &function.blocks[index].term {
+            Some(Terminator::Jump(target)) => {
+                out.push_str(&format!("  bb{index} -> bb{};\n", target.0));
+            }
+            Some(Terminator::Branch {
+                then_bb, else_bb, ..
+            }) => {
+                out.push_str(&format!(
+                    "  bb{index} -> bb{} [label=\"then\"];\n",
+                    then_bb.0
+                ));
+                out.push_str(&format!(
+                    "  bb{index} -> bb{} [label=\"else\"];\n",
+                    else_bb.0
+                ));
+            }
+            _ => {}
+        }
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Escapes text for a double-quoted Graphviz string.
+fn dot_escape(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\l"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 // ---- Validation --------------------------------------------------------
 
 /// Checks that `function` is well formed:
@@ -827,6 +897,34 @@ mod tests {
             panic: crate::codegen::Panic::DivideByZero,
             span: crate::span::Span::new(0, 0),
         }
+    }
+
+    #[test]
+    fn dot_output_has_boxes_and_labelled_edges() {
+        let f = function(vec![
+            block(vec![set(1, 1)], branch(v(0), v(1), 1, 2)),
+            block(vec![], jump(3)),
+            block(vec![panic_inst()], Terminator::Unreachable),
+            block(vec![], Terminator::Return(Some(v(1)))),
+        ]);
+        let expected = r#"digraph "f" {
+  node [shape=box, fontname="monospace"];
+  bb0 [label="bb0:  # entry\l  v1 = 1\l  branch v0 < v1 then bb1 else bb2\l"];
+  bb1 [label="bb1:  # preds: bb0\l  jump bb3\l"];
+  bb2 [label="bb2:  # preds: bb0\l  panic \"attempt to divide by zero\"\l  unreachable\l"];
+  bb3 [label="bb3:  # preds: bb1\l  return v1\l"];
+  bb0 -> bb1 [label="then"];
+  bb0 -> bb2 [label="else"];
+  bb1 -> bb3;
+}
+"#;
+        assert_eq!(to_dot(&f), expected);
+    }
+
+    #[test]
+    fn dot_escapes_quotes_backslashes_and_newlines() {
+        assert_eq!(dot_escape(r#"a "b" \c"#), r#"a \"b\" \\c"#);
+        assert_eq!(dot_escape("x\ny"), r"x\ly");
     }
 
     #[test]
