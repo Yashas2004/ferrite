@@ -763,9 +763,10 @@ impl<'d> FnChecker<'d> {
         &mut self,
         target: &ast::Expr,
         value: &ast::Expr,
-        _span: Span,
+        span: Span,
     ) -> Result<(hir::ExprKind, Ty), CompileError> {
         let target = self.check_expr(target)?;
+        self.check_mutable(&target, span)?;
         let value = self.check_expr(value)?;
         if !value.ty.fits(target.ty) {
             return Err(self.mismatch(target.ty, &value).with_note_at(
@@ -1080,6 +1081,53 @@ impl<'d> FnChecker<'d> {
             ),
             block_value_span(block),
         )
+    }
+
+    /// Assignment needs the target's root local to be `mut`. For `p.x.y`
+    /// the root is `p`: fields of an immutable binding are immutable too.
+    fn check_mutable(&self, target: &hir::Expr, assign_span: Span) -> Result<(), CompileError> {
+        let mut root = target;
+        let id = loop {
+            match &root.kind {
+                hir::ExprKind::Local(id) => break *id,
+                hir::ExprKind::Field { base, .. } => root = base,
+                _ => unreachable!("the parser only allows locals and fields as targets"),
+            }
+        };
+        let local = &self.locals[id.0];
+        if local.mutable {
+            return Ok(());
+        }
+
+        // Parameters are the first locals.
+        if id.0 < self.sig.param_tys.len() {
+            return Err(CompileError::new(
+                format!("cannot assign to immutable argument `{}`", local.name),
+                assign_span,
+            )
+            .with_help_at(
+                local.span,
+                format!(
+                    "parameters cannot be `mut` yet; copy it into a local first: `let mut {0} = {0};`",
+                    local.name
+                ),
+            ));
+        }
+
+        let message = match &target.kind {
+            hir::ExprKind::Local(_) => {
+                format!("cannot assign twice to immutable variable `{}`", local.name)
+            }
+            _ => format!(
+                "cannot assign to `{}`, as `{}` is not declared as mutable",
+                self.place_text(target),
+                local.name
+            ),
+        };
+        Err(CompileError::new(message, assign_span).with_help_at(
+            local.span,
+            format!("consider making this binding mutable: `mut {}`", local.name),
+        ))
     }
 
     /// Renders an assignment target as source-like text: `p`, `p.x.y`.
