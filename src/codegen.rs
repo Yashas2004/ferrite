@@ -421,6 +421,15 @@ impl<'a> Codegen<'a> {
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs)?,
+            ExprKind::Assign { target, value } => match &target.kind {
+                ExprKind::Local(id) => {
+                    self.expr(value)?;
+                    let slot = self.slot(*id);
+                    self.emit(&format!("movq %rax, {slot}"));
+                }
+                // The only other target is a field, whose base is a struct.
+                _ => return Err(self.struct_error(target.span)),
+            },
             _ => {
                 return Err(CompileError::new("not supported by codegen yet", expr.span));
             }
