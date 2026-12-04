@@ -21,9 +21,9 @@ fn stderr(output: &Output) -> String {
 #[test]
 fn examples_parse() {
     let examples = [
-        ("examples/fib.rs", "parsed 2 items OK\n"),
-        ("examples/factorial.rs", "parsed 2 items OK\n"),
-        ("examples/point.rs", "parsed 3 items OK\n"),
+        ("examples/fib.rs", "type-checked 2 items OK\n"),
+        ("examples/factorial.rs", "type-checked 2 items OK\n"),
+        ("examples/point.rs", "type-checked 3 items OK\n"),
     ];
     for (path, expected) in examples {
         let output = ferrite(&[path]);

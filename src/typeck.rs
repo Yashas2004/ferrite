@@ -36,6 +36,7 @@ pub fn check_program(program: &ast::Program) -> Result<hir::Program, CompileErro
         structs: decls.structs,
         fns,
         main,
+        span: program.span,
     })
 }
 

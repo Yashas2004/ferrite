@@ -32,6 +32,7 @@ pub struct Program {
     /// The entry point. Its return value (`i64`, or `()` meaning 0) is the
     /// process exit status.
     pub main: FnId,
+    pub span: Span,
 }
 
 impl Program {

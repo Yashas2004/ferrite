@@ -1,13 +1,14 @@
 //! ferrite: a compiler for a small subset of Rust, targeting x86-64 Linux.
 //!
 //! Pipeline (phases marked "stub" are not implemented yet):
-//!   source -> lexer -> parser -> typeck (stub) -> codegen (stub) -> gcc
+//!   source -> lexer -> parser -> typeck -> codegen (stub) -> gcc
 
 mod ast;
 mod ast_printer;
 mod codegen;
 mod error;
 mod hir;
+mod hir_printer;
 mod lexer;
 mod parser;
 mod span;
@@ -20,22 +21,25 @@ use std::process::ExitCode;
 use crate::span::LineIndex;
 
 const USAGE: &str = "\
-usage: ferrite <file.rs> [--tokens] [--ast]
+usage: ferrite <file.rs> [--tokens] [--ast] [--hir]
 
   --tokens   print the token stream
   --ast      print the syntax tree
+  --hir      print the type-checked tree
 
-With no flag, ferrite parses the file and reports whether it succeeded.";
+With no flag, ferrite type-checks the file and reports whether it succeeded.";
 
 fn main() -> ExitCode {
     let mut path: Option<String> = None;
     let mut print_tokens = false;
     let mut print_ast = false;
+    let mut print_hir = false;
 
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--tokens" => print_tokens = true,
             "--ast" => print_ast = true,
+            "--hir" => print_hir = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -84,7 +88,7 @@ fn main() -> ExitCode {
         }
         // `--tokens` on its own is a lexer debugging aid: stop before
         // parsing, so it still works on files the parser rejects.
-        if !print_ast {
+        if !print_ast && !print_hir {
             return ExitCode::SUCCESS;
         }
     }
@@ -99,11 +103,27 @@ fn main() -> ExitCode {
 
     if print_ast {
         print!("{}", ast_printer::print_program(&program, &source));
+        // Likewise, `--ast` alone works on files that fail type checking.
+        if !print_hir {
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    let hir = match typeck::check_program(&program) {
+        Ok(hir) => hir,
+        Err(err) => {
+            eprint!("{}", err.render(&path, &source));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if print_hir {
+        print!("{}", hir_printer::print_program(&hir, &source));
         return ExitCode::SUCCESS;
     }
 
     let count = program.items.len();
     let noun = if count == 1 { "item" } else { "items" };
-    println!("parsed {count} {noun} OK");
+    println!("type-checked {count} {noun} OK");
     ExitCode::SUCCESS
 }
