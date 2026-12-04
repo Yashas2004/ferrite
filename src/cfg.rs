@@ -248,17 +248,7 @@ pub fn merge_blocks(function: &mut Function) -> bool {
 /// In debug builds the validator runs on the lowered function and after
 /// every pass, so a pass that breaks the IR is caught where it does.
 pub fn optimize(function: &mut Function) -> Vec<CompileError> {
-    let mut check = |function: &Function, pass: &str| {
-        if cfg!(debug_assertions) {
-            if let Err(problem) = validate(function) {
-                let preds = analyze(function).preds;
-                panic!(
-                    "invalid TAC after {pass}: {problem}\n{}",
-                    tac::print_function(function, &preds)
-                );
-            }
-        }
-    };
+    let mut check = |function: &Function, pass: &str| check(function, pass);
     check(function, "lowering");
     cleanup(function, &mut check);
     let mut warnings = Vec::new();
@@ -271,6 +261,21 @@ pub fn optimize(function: &mut Function) -> Vec<CompileError> {
         cleanup(function, &mut check);
     }
     warnings
+}
+
+/// In debug builds, validates `function` and panics, printing it, if it
+/// is malformed. Every pass calls this after it runs, with its name, so a
+/// broken pass is caught right where it breaks the IR.
+pub fn check(function: &Function, pass: &str) {
+    if cfg!(debug_assertions) {
+        if let Err(problem) = validate(function) {
+            let preds = analyze(function).preds;
+            panic!(
+                "invalid TAC after {pass}: {problem}\n{}",
+                tac::print_function(function, &preds)
+            );
+        }
+    }
 }
 
 // ---- Graphviz ------------------------------------------------------------

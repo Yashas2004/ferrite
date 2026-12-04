@@ -6,7 +6,8 @@
 //! At `-O1`, constant folding (`fold`) runs on the typed tree before
 //! codegen. At `-O2`, the typed tree is folded, lowered to three-address
 //! code (`lower`), cleaned up and folded again on its control-flow graph
-//! (`cfg`), and turned into assembly by `tac_codegen`.
+//! (`cfg`), simplified using liveness (`simplify`), and turned into
+//! assembly by `tac_codegen`.
 
 mod asm;
 mod ast;
@@ -24,6 +25,7 @@ mod liveness;
 mod lower;
 mod parser;
 mod peephole;
+mod simplify;
 mod span;
 mod tac;
 mod tac_codegen;
@@ -340,13 +342,15 @@ fn compile(args: &Args) -> ExitCode {
 }
 
 /// The `-O2` middle end: folds the typed tree, lowers it to TAC, and runs
-/// the CFG passes on each function. Prints the warnings of both folders;
+/// the CFG passes and then the liveness-based passes on each function. Prints the warnings of both folders;
 /// both may warn about the same division, so each span is reported once.
 fn middle_end(hir: &mut hir::Program, path: &str, source: &str) -> Vec<tac::Function> {
     let mut warnings = fold::fold_program(hir);
     let mut functions = lower::lower_program(hir);
     for function in &mut functions {
-        for warning in cfg::optimize(function) {
+        let function_warnings = cfg::optimize(function);
+        simplify::optimize(function);
+        for warning in function_warnings {
             let mut seen = false;
             for earlier in &warnings {
                 if earlier.span == warning.span {

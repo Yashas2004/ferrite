@@ -445,6 +445,12 @@ fn liveness_flag_annotates_blocks_and_instructions() {
     assert!(output.status.success(), "{}", stderr(&output));
     let out = stdout(&output);
     assert!(out.contains("bb0:  # entry; in: {n}; out: {n}\n"), "{out}");
-    assert!(out.contains("bb3:  # preds: bb1, bb2; in: {t1}; out: {}\n"), "{out}");
-    assert!(out.contains("  t3 = call fib(t2)         # live: {n, t3}\n"), "{out}");
+    assert!(
+        out.contains("bb3:  # preds: bb1, bb2; in: {t1}; out: {}\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  t3 = call fib(t2)         # live: {n, t3}\n"),
+        "{out}"
+    );
 }
