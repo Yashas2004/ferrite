@@ -31,6 +31,12 @@
 //! through a hidden pointer in %rdi (which shifts every argument one word
 //! later) and returned in %rax.
 //!
+//! Blocks are laid out in reverse postorder, the order the CFG passes
+//! number them in and the register allocator numbers instructions in. A
+//! jump to the block laid out next is left out, and a branch whose `then`
+//! or `else` block comes next jumps only to the other one, on the inverted
+//! condition for `else`.
+//!
 //! The output then goes through the peephole pass.
 
 use crate::asm::{Cond, Gap, Inst, Line, Operand as Asm, Reg};
@@ -187,16 +193,12 @@ pub fn function(
     };
     backend.emit(Inst::Heading(heading));
     backend.prologue();
-    let mut first = true;
-    for index in 0..function.blocks.len() {
-        let id = BlockId(index as u32);
-        // The entry is normally bb0 (the CFG passes number blocks in
-        // reverse postorder), but don't rely on it.
-        if first && id != function.entry {
-            backend.emit(Inst::Jmp(backend.label(function.entry)));
-        }
-        first = false;
-        backend.block(id);
+    // Reverse postorder starts at the entry, so the prologue falls into
+    // it. Blocks the entry can't reach are left out.
+    let order = regalloc::layout(function);
+    for (position, id) in order.iter().enumerate() {
+        let next = order.get(position + 1).copied();
+        backend.block(*id, next);
     }
     backend.emit(Inst::Blank);
     peephole::optimize(&mut backend.lines);
@@ -434,7 +436,8 @@ impl Backend<'_> {
 
     // ---- Blocks and instructions --------------------------------------
 
-    fn block(&mut self, id: BlockId) {
+    /// Emits block `id`; `next` is the block laid out after it.
+    fn block(&mut self, id: BlockId, next: Option<BlockId>) {
         let label = self.label(id);
         self.emit(Inst::Label(label));
         let function = self.function;
@@ -445,7 +448,7 @@ impl Backend<'_> {
         }
         let term = function.term(id);
         self.emit(Inst::Comment(tac::print_term(function, term)));
-        self.terminator(term);
+        self.terminator(term, next);
     }
 
     fn inst(&mut self, inst: &Tac) {
@@ -588,11 +591,14 @@ impl Backend<'_> {
         }
     }
 
-    fn terminator(&mut self, term: &Terminator) {
+    fn terminator(&mut self, term: &Terminator, next: Option<BlockId>) {
         match term {
             Terminator::Jump(target) => {
-                let label = self.label(*target);
-                self.emit(Inst::Jmp(label));
+                // Falls through to the next block.
+                if next != Some(*target) {
+                    let label = self.label(*target);
+                    self.emit(Inst::Jmp(label));
+                }
             }
             Terminator::Branch {
                 op,
@@ -602,10 +608,19 @@ impl Backend<'_> {
                 else_bb,
             } => {
                 self.compare(*a, *b);
+                let cond = condition(*op);
                 let then_label = self.label(*then_bb);
                 let else_label = self.label(*else_bb);
-                self.emit(Inst::Jcc(condition(*op), then_label));
-                self.emit(Inst::Jmp(else_label));
+                if next == Some(*then_bb) {
+                    // Fall through to `then`; jump to `else` when the
+                    // condition fails.
+                    self.emit(Inst::Jcc(cond.invert(), else_label));
+                } else if next == Some(*else_bb) {
+                    self.emit(Inst::Jcc(cond, then_label));
+                } else {
+                    self.emit(Inst::Jcc(cond, then_label));
+                    self.emit(Inst::Jmp(else_label));
+                }
             }
             Terminator::Return(value) => {
                 if let Some(value) = value {
@@ -905,6 +920,76 @@ mod tests {
         // main uses only %r10: nothing to save.
         let main = body_of(&asm(FIB, options), "main");
         assert!(!has(&main, "pushq %rbx"), "{main:#?}");
+    }
+
+    #[test]
+    fn branches_fall_through_to_the_next_block() {
+        // fib: bb0 branches to bb1 (next: inverted jump to bb2), bb1 jumps
+        // over bb2 to bb3, and bb2 falls into bb3.
+        let body = body_of(&asm(FIB, ALLOCATED), "fib");
+        assert!(has(&body, "jge .L.fib.bb2"), "{body:#?}");
+        assert!(!has(&body, "jl .L.fib.bb1"), "{body:#?}");
+        let mut jumps_to_bb3 = 0;
+        for line in &body {
+            if line == "jmp .L.fib.bb3" {
+                jumps_to_bb3 += 1;
+            }
+        }
+        assert_eq!(jumps_to_bb3, 1, "{body:#?}");
+
+        // The `else` side next: in primes.rs, `branch t1 > n then bb11
+        // else bb4` has its `then`, a join block, laid out further on, so
+        // it jumps there on the condition itself and falls into bb4.
+        let source = include_str!("../examples/primes.rs");
+        let tac = tac(source);
+        let numbered = regalloc::print_numbered(&tac[0], &regalloc::linearize(&tac[0]));
+        assert!(
+            numbered.contains("branch t1 > n then bb11 else bb4\n      bb4:"),
+            "{numbered}"
+        );
+        let body = body_of(&asm(source, ALLOCATED), "count_primes");
+        assert!(has(&body, "jg .L.count_primes.bb11"), "{body:#?}");
+    }
+
+    #[test]
+    fn a_branch_to_neither_next_block_jumps_twice() {
+        // bb0: jump bb1
+        // bb1: branch a < 10 then bb0 else bb1
+        // Both of bb1's successors lie behind it, so neither falls through.
+        // (The loop never ends; the code is only generated, not run.)
+        use crate::tac::Block;
+        let block = |insts: Vec<Tac>, term| Block {
+            insts,
+            term: Some(term),
+        };
+        let a = Operand::VReg(VReg(0));
+        let function = Function {
+            name: "g".to_string(),
+            params: vec![Param::Scalar(VReg(0))],
+            sret: None,
+            blocks: vec![
+                block(vec![], Terminator::Jump(BlockId(1))),
+                block(
+                    vec![],
+                    Terminator::Branch {
+                        op: CmpOp::Lt,
+                        a,
+                        b: Operand::Imm(10),
+                        then_bb: BlockId(0),
+                        else_bb: BlockId(1),
+                    },
+                ),
+            ],
+            entry: BlockId(0),
+            vregs: vec!["a".to_string()],
+            slots: Vec::new(),
+        };
+        let mut panics = Vec::new();
+        let lines = super::function(&function, "g".to_string(), ALLOCATED, &mut panics);
+        let out = crate::asm::emit(&lines);
+        let body = body_of(&out, "g");
+        let expected_end = ["jl .L.g.bb0", "jmp .L.g.bb1"];
+        assert_eq!(body[body.len() - 2..], expected_end, "{body:#?}");
     }
 
     #[test]
