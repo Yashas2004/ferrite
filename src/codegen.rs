@@ -1,6 +1,452 @@
-//! Code generator (phase 4, not implemented yet).
+//! Code generator: HIR -> x86-64 assembly (AT&T syntax, System V ABI,
+//! Linux), for a program linked without libc.
 //!
-//! Plan: walk the type-checked AST and emit x86-64 assembly in AT&T syntax
-//! following the System V ABI on Linux. Locals live in stack slots relative
-//! to %rbp; expressions are evaluated into %rax. The output `.s` file is then
-//! assembled and linked by invoking `gcc`.
+//! This is a simple stack machine:
+//!
+//! - Every expression leaves its value in `%rax`. A `bool` is 0 or 1. A `()`
+//!   leaves `%rax` unspecified. An expression of type `!` never falls through
+//!   to the code after it.
+//! - Temporaries are pushed on the machine stack. `depth` counts the 8-byte
+//!   pushes made since the prologue, so stack alignment is always known.
+//! - Every local (parameters included) has an 8-byte slot in the frame at
+//!   `-8*(id+1)(%rbp)`.
+//!
+//! Frame layout of a function, addresses growing upwards:
+//!
+//! ```text
+//!   24(%rbp)   8th argument          \  only for functions with more
+//!   16(%rbp)   7th argument          /  than 6 parameters
+//!    8(%rbp)   return address
+//!    0(%rbp)   caller's %rbp
+//!   -8(%rbp)   local 0 (first parameter)
+//!  -16(%rbp)   local 1
+//!      ...     (rounded up to 16 bytes)
+//!              temporaries pushed while evaluating expressions
+//! ```
+//!
+//! Symbols: a ferrite function `f` becomes `_fe_f`. Runtime routines
+//! contain a `.`, which no identifier can, so they never clash with user
+//! functions: `_fe.panic`. The program's entry point is `_start`.
+
+use crate::error::CompileError;
+use crate::hir::{Block, ElseBranch, Expr, ExprKind, FnDef, LocalId, Program, Stmt, StmtKind};
+use crate::span::{LineIndex, Span};
+use crate::types::Ty;
+
+/// Options that change the generated code.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Check at the entry of every function that `%rsp` is 16-byte
+    /// aligned, and panic with "misaligned stack" otherwise. Nothing in the
+    /// generated code needs alignment (there is no libc and no SSE), so
+    /// this is the only way to make alignment bugs visible; the tests use
+    /// it.
+    pub check_stack_alignment: bool,
+}
+
+/// Generates the assembly for a whole program.
+pub fn generate(program: &Program, source: &str, options: Options) -> Result<String, CompileError> {
+    let mut codegen = Codegen {
+        program,
+        struct_names: program.struct_names(),
+        index: LineIndex::new(source),
+        options,
+        out: String::new(),
+        next_label: 0,
+        depth: 0,
+        locals_of: None,
+        return_label: String::new(),
+        loops: Vec::new(),
+        used_panics: Vec::new(),
+    };
+    codegen.program()?;
+    Ok(codegen.out)
+}
+
+/// A runtime panic the program may raise. Each one used gets a message in
+/// `.rodata` and a small stub that passes the message to `_fe.panic`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Panic {
+    MisalignedStack,
+}
+
+impl Panic {
+    fn message(self) -> &'static str {
+        match self {
+            Panic::MisalignedStack => "misaligned stack",
+        }
+    }
+
+    /// The suffix of this panic's labels: `.L.panic.<name>` for the stub
+    /// and `.L.msg.<name>` for the message.
+    fn name(self) -> &'static str {
+        match self {
+            Panic::MisalignedStack => "misaligned_stack",
+        }
+    }
+}
+
+/// The labels of an enclosing loop, for `break`.
+struct LoopLabels {
+    /// Where `break` jumps to.
+    end: String,
+    /// `depth` at the start of the loop. A `break` from inside a partly
+    /// evaluated expression must first drop the temporaries pushed since.
+    depth: usize,
+}
+
+struct Codegen<'a> {
+    program: &'a Program,
+    struct_names: Vec<String>,
+    index: LineIndex<'a>,
+    options: Options,
+    out: String,
+    /// Counter that makes every generated label unique.
+    next_label: usize,
+
+    // State for the function being generated.
+    /// Number of 8-byte values pushed since the prologue.
+    depth: usize,
+    /// The function whose locals are in scope.
+    locals_of: Option<&'a FnDef>,
+    /// The label of the function's epilogue, where `return` jumps.
+    return_label: String,
+    /// Enclosing loops, innermost last.
+    loops: Vec<LoopLabels>,
+
+    /// Panics referenced anywhere in the program.
+    used_panics: Vec<Panic>,
+}
+
+impl<'a> Codegen<'a> {
+    // ---- Output helpers -----------------------------------------------
+
+    /// Emits one indented instruction.
+    fn emit(&mut self, instruction: &str) {
+        self.out.push_str("    ");
+        self.out.push_str(instruction);
+        self.out.push('\n');
+    }
+
+    fn emit_label(&mut self, label: &str) {
+        self.out.push_str(label);
+        self.out.push_str(":\n");
+    }
+
+    /// Emits `# line:col: <source line>` for the start of `span`, so the
+    /// assembly can be read side by side with the source.
+    fn emit_source_comment(&mut self, span: Span) {
+        let (line, column) = self.index.line_col(span.start);
+        let text = self.index.line_text(line).trim();
+        self.out
+            .push_str(&format!("    # {line}:{column}: {text}\n"));
+    }
+
+    /// A fresh label such as `.L.else.12`.
+    fn new_label(&mut self, kind: &str) -> String {
+        let label = format!(".L.{kind}.{}", self.next_label);
+        self.next_label += 1;
+        label
+    }
+
+    fn push_rax(&mut self) {
+        self.emit("pushq %rax");
+        self.depth += 1;
+    }
+
+    fn pop(&mut self, register: &str) {
+        self.emit(&format!("popq {register}"));
+        self.depth -= 1;
+    }
+
+    /// The frame slot of a local: `-8*(id+1)(%rbp)`.
+    fn slot(&self, id: LocalId) -> String {
+        format!("{}(%rbp)", -8 * (id.0 as i64 + 1))
+    }
+
+    /// Jumps to the stub of `panic`, recording that it is used.
+    fn emit_panic_jump(&mut self, condition_jump: &str, panic: Panic) {
+        if !self.used_panics.contains(&panic) {
+            self.used_panics.push(panic);
+        }
+        self.emit(&format!("{condition_jump} .L.panic.{}", panic.name()));
+    }
+
+    fn ty_name(&self, ty: Ty) -> String {
+        ty.display(&self.struct_names).to_string()
+    }
+
+    /// The error for any struct-typed value, which phase 5 will support.
+    fn struct_error(&self, span: Span) -> CompileError {
+        CompileError::new("structs are not supported by codegen yet (phase 5)", span)
+    }
+
+    // ---- Program ------------------------------------------------------
+
+    fn program(&mut self) -> Result<(), CompileError> {
+        self.out.push_str("# Generated by ferrite.\n");
+        self.out.push_str("    .text\n\n");
+        self.runtime();
+
+        let program = self.program;
+        for def in &program.fns {
+            self.function(def)?;
+        }
+
+        self.panic_stubs();
+        self.rodata();
+        // Mark the stack as non-executable; without this, ld warns.
+        self.out
+            .push_str("\n    .section .note.GNU-stack,\"\",@progbits\n");
+        Ok(())
+    }
+
+    /// `_start` and `_fe.panic`.
+    fn runtime(&mut self) {
+        let main = &self.program.fns[self.program.main.0];
+        let main_returns_unit = main.ret_ty != Ty::I64;
+
+        self.out
+            .push_str("# Entry point: call main, then exit with its result as the status.\n");
+        self.out.push_str("    .globl _start\n");
+        self.emit_label("_start");
+        self.emit("xorq %rbp, %rbp            # mark the outermost frame");
+        self.emit("andq $-16, %rsp            # align the stack for the call");
+        self.emit("call _fe_main");
+        if main_returns_unit {
+            self.emit("xorq %rdi, %rdi            # main returns (): exit status 0");
+        } else {
+            self.emit("movq %rax, %rdi");
+            self.emit("andq $0xff, %rdi           # exit statuses are 0..=255");
+        }
+        self.emit("movq $60, %rax             # syscall: exit");
+        self.emit("syscall");
+        self.out.push('\n');
+
+        self.out
+            .push_str("# _fe.panic(message: %rdi, length: %rsi): print\n");
+        self.out.push_str("#   thread 'main' panicked: <message>\n");
+        self.out
+            .push_str("# to stderr and exit with status 101. Never returns.\n");
+        self.emit_label("_fe.panic");
+        self.emit("movq %rdi, %r12");
+        self.emit("movq %rsi, %r13");
+        self.emit_write_stderr("leaq .L.panic_prefix(%rip), %rsi", PANIC_PREFIX.len());
+        self.emit("movq $1, %rax              # syscall: write(2, message, length)");
+        self.emit("movq $2, %rdi");
+        self.emit("movq %r12, %rsi");
+        self.emit("movq %r13, %rdx");
+        self.emit("syscall");
+        self.emit_write_stderr("leaq .L.newline(%rip), %rsi", 1);
+        self.emit("movq $60, %rax             # syscall: exit(101)");
+        self.emit("movq $101, %rdi");
+        self.emit("syscall");
+        self.out.push('\n');
+    }
+
+    /// write(2, <buffer loaded by load_buffer>, length)
+    fn emit_write_stderr(&mut self, load_buffer: &str, length: usize) {
+        self.emit("movq $1, %rax              # syscall: write");
+        self.emit("movq $2, %rdi              # fd 2: stderr");
+        self.emit(load_buffer);
+        self.emit(&format!("movq ${length}, %rdx"));
+        self.emit("syscall");
+    }
+
+    fn panic_stubs(&mut self) {
+        let panics = self.used_panics.clone();
+        for panic in panics {
+            self.emit_label(&format!(".L.panic.{}", panic.name()));
+            self.emit(&format!("leaq .L.msg.{}(%rip), %rdi", panic.name()));
+            self.emit(&format!("movq ${}, %rsi", panic.message().len()));
+            self.emit("call _fe.panic");
+        }
+    }
+
+    fn rodata(&mut self) {
+        self.out.push_str("\n    .section .rodata\n");
+        self.emit_label(".L.panic_prefix");
+        self.emit(&format!(".ascii \"{}\"", escape(PANIC_PREFIX)));
+        self.emit_label(".L.newline");
+        self.emit(".ascii \"\\n\"");
+        let panics = self.used_panics.clone();
+        for panic in panics {
+            self.emit_label(&format!(".L.msg.{}", panic.name()));
+            self.emit(&format!(".ascii \"{}\"", escape(panic.message())));
+        }
+    }
+
+    // ---- Functions ----------------------------------------------------
+
+    fn function(&mut self, def: &'a FnDef) -> Result<(), CompileError> {
+        // Struct-typed locals and return values need phase 5.
+        for local in &def.locals {
+            if let Ty::Struct(_) = local.ty {
+                return Err(self.struct_error(local.span));
+            }
+        }
+        if let Ty::Struct(_) = def.ret_ty {
+            return Err(self.struct_error(def.span));
+        }
+
+        self.depth = 0;
+        self.locals_of = Some(def);
+        self.loops.clear();
+        self.return_label = format!(".L.return.{}", def.name);
+
+        self.out.push_str(&format!("# {}\n", self.signature(def)));
+        self.out.push_str(&format!("    .globl _fe_{}\n", def.name));
+        self.emit_label(&format!("_fe_{}", def.name));
+
+        // Prologue. After `push %rbp`, %rsp is 16-byte aligned (the caller
+        // aligned it before `call`, which pushed 8 bytes, and so did we),
+        // and the frame size is a multiple of 16.
+        let frame_size = round_up_to_16(8 * def.locals.len());
+        self.emit("pushq %rbp");
+        self.emit("movq %rsp, %rbp");
+        if frame_size > 0 {
+            self.emit(&format!("subq ${frame_size}, %rsp"));
+        }
+        if self.options.check_stack_alignment {
+            self.emit("testq $15, %rsp");
+            self.emit_panic_jump("jnz", Panic::MisalignedStack);
+        }
+
+        // Move the parameters into their slots: the first six arrive in
+        // registers, the rest on the caller's stack above the return
+        // address.
+        for (index, param) in def.params.iter().enumerate() {
+            let slot = self.slot(*param);
+            if index < ARG_REGISTERS.len() {
+                self.emit(&format!("movq {}, {slot}", ARG_REGISTERS[index]));
+            } else {
+                let offset = 16 + 8 * (index - ARG_REGISTERS.len());
+                self.emit(&format!("movq {offset}(%rbp), %rax"));
+                self.emit(&format!("movq %rax, {slot}"));
+            }
+        }
+
+        self.block(&def.body)?;
+        assert_eq!(self.depth, 0, "unbalanced pushes in `{}`", def.name);
+
+        // Epilogue. `return` jumps here with its value in %rax. Restoring
+        // %rsp from %rbp also drops any temporaries a `return` left behind.
+        let return_label = self.return_label.clone();
+        self.emit_label(&return_label);
+        self.emit("movq %rbp, %rsp");
+        self.emit("popq %rbp");
+        self.emit("ret");
+        self.out.push('\n');
+        Ok(())
+    }
+
+    /// `fn name(a: i64, b: bool) -> i64`, for a comment above the function.
+    fn signature(&self, def: &FnDef) -> String {
+        let mut params = Vec::new();
+        for id in &def.params {
+            let local = &def.locals[id.0];
+            params.push(format!("{}: {}", local.name, self.ty_name(local.ty)));
+        }
+        format!(
+            "fn {}({}) -> {}",
+            def.name,
+            params.join(", "),
+            self.ty_name(def.ret_ty)
+        )
+    }
+
+    // ---- Blocks and statements ----------------------------------------
+
+    fn block(&mut self, block: &Block) -> Result<(), CompileError> {
+        for stmt in &block.stmts {
+            self.stmt(stmt)?;
+        }
+        if let Some(tail) = &block.tail {
+            self.emit_source_comment(tail.span);
+            self.expr(tail)?;
+        }
+        Ok(())
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) -> Result<(), CompileError> {
+        self.emit_source_comment(stmt.span);
+        match &stmt.kind {
+            StmtKind::Let { local, init } => {
+                self.expr(init)?;
+                let slot = self.slot(*local);
+                self.emit(&format!("movq %rax, {slot}"));
+            }
+            StmtKind::Expr { expr, .. } => self.expr(expr)?,
+        }
+        Ok(())
+    }
+
+    // ---- Expressions --------------------------------------------------
+
+    fn expr(&mut self, expr: &Expr) -> Result<(), CompileError> {
+        if let Ty::Struct(_) = expr.ty {
+            // Phase 5 note: struct literals must evaluate their fields in
+            // `eval_order` (source order), not declaration order, since
+            // field values can have effects.
+            return Err(self.struct_error(expr.span));
+        }
+
+        match &expr.kind {
+            ExprKind::IntLit(value) => self.load_immediate(*value),
+            ExprKind::BoolLit(value) => {
+                let bit = if *value { 1 } else { 0 };
+                self.emit(&format!("movq ${bit}, %rax"));
+            }
+            ExprKind::UnitLit => {}
+            ExprKind::Local(id) => {
+                let slot = self.slot(*id);
+                self.emit(&format!("movq {slot}, %rax"));
+            }
+            ExprKind::Return(value) => {
+                if let Some(value) = value {
+                    self.expr(value)?;
+                }
+                let return_label = self.return_label.clone();
+                self.emit(&format!("jmp {return_label}"));
+            }
+            ExprKind::Block(block) => self.block(block)?,
+            _ => {
+                return Err(CompileError::new("not supported by codegen yet", expr.span));
+            }
+        }
+        Ok(())
+    }
+
+    /// `movq` takes a sign-extended 32-bit immediate; larger values need
+    /// `movabsq`.
+    fn load_immediate(&mut self, value: i64) {
+        if value >= i32::MIN as i64 && value <= i32::MAX as i64 {
+            self.emit(&format!("movq ${value}, %rax"));
+        } else {
+            self.emit(&format!("movabsq ${value}, %rax"));
+        }
+    }
+}
+
+/// System V integer argument registers, in order.
+const ARG_REGISTERS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
+
+const PANIC_PREFIX: &str = "thread 'main' panicked: ";
+
+fn round_up_to_16(bytes: usize) -> usize {
+    (bytes + 15) / 16 * 16
+}
+
+/// Escapes text for an `.ascii` directive.
+fn escape(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
