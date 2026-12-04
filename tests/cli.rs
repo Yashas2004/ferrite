@@ -305,7 +305,7 @@ fn codegen_errors_are_rendered() {
     assert_eq!(output.status.code(), Some(1));
     let expected_start = "\
 error: structs are not supported by codegen yet (phase 5)
- --> examples/point.rs:9:8
+ --> examples/point.rs:9:1
 ";
     assert!(
         stderr(&output).starts_with(expected_start),

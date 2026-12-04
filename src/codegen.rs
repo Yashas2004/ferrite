@@ -499,13 +499,7 @@ impl<'a> Codegen<'a> {
     // ---- Functions ----------------------------------------------------
 
     fn function(&mut self, id: FnId, def: &'a FnDef) -> Result<(), CompileError> {
-        // Struct-typed parameters and return values need phase 5.
-        for param in &def.params {
-            let local = &def.locals[param.0];
-            if let Ty::Struct(_) = local.ty {
-                return Err(self.struct_error(local.span));
-            }
-        }
+        // Struct return values need phase 5.
         if let Ty::Struct(_) = def.ret_ty {
             return Err(self.struct_error(def.span));
         }
@@ -546,20 +540,36 @@ impl<'a> Codegen<'a> {
         // Move the parameters into their slots: the first six arrive in
         // registers, the rest on the caller's stack above the return
         // address.
+        //
+        // A struct parameter arrives as the address of the caller's copy,
+        // and is copied again into the parameter's own slot, so the callee
+        // owns its value outright. The copy goes through %rax and %r11,
+        // neither of which holds an argument, so the registers still to be
+        // read are not disturbed.
         for (index, param) in def.params.iter().enumerate() {
-            let slot = self.slot(*param);
-            let name = &def.locals[param.0].name;
-            if self.is_zero_sized(def.locals[param.0].ty) {
+            let local = &def.locals[param.0];
+            if self.is_zero_sized(local.ty) {
                 continue;
             }
-            if index < ARG_REGISTERS.len() {
-                let store = format!("movq {}, {slot}", ARG_REGISTERS[index]);
-                self.emit(&format!("{store:<27}# parameter {name}"));
+            let slot_offset = self.frame.locals[param.0];
+            let incoming = if index < ARG_REGISTERS.len() {
+                ARG_REGISTERS[index].to_string()
             } else {
-                let offset = 16 + 8 * (index - ARG_REGISTERS.len());
-                let load = format!("movq {offset}(%rbp), %rax");
-                self.emit(&format!("{load:<27}# parameter {name}"));
-                self.emit(&format!("movq %rax, {slot}"));
+                format!("{}(%rbp)", 16 + 8 * (index - ARG_REGISTERS.len()))
+            };
+            if let Ty::Struct(_) = local.ty {
+                let load = format!("movq {incoming}, %rax");
+                self.emit(&format!("{load:<27}# address of parameter {}", local.name));
+                let size = self.layouts.size_of(local.ty);
+                let what = format!("parameter {}", local.name);
+                self.copy(size, "%rax", 0, "%rbp", slot_offset, &what);
+            } else if index < ARG_REGISTERS.len() {
+                let store = format!("movq {incoming}, {slot_offset}(%rbp)");
+                self.emit(&format!("{store:<27}# parameter {}", local.name));
+            } else {
+                let load = format!("movq {incoming}, %rax");
+                self.emit(&format!("{load:<27}# parameter {}", local.name));
+                self.emit(&format!("movq %rax, {slot_offset}(%rbp)"));
             }
         }
 
@@ -882,11 +892,6 @@ impl<'a> Codegen<'a> {
     /// `call`. The result comes back in %rax.
     fn call(&mut self, func: FnId, args: &[Expr]) -> Result<(), CompileError> {
         let name = self.program.fns[func.0].name.clone();
-        for arg in args {
-            if let Ty::Struct(_) = arg.ty {
-                return Err(self.struct_error(arg.span));
-            }
-        }
         if let Ty::Struct(_) = self.program.fns[func.0].ret_ty {
             return Err(self.struct_error(self.program.fns[func.0].span));
         }
@@ -895,8 +900,19 @@ impl<'a> Codegen<'a> {
 
         // 1. Evaluate the arguments left to right, pushing each. Argument i
         //    then sits at 8*(count-1-i)(%rsp).
+        //
+        //    A struct argument is passed as the address of a copy made right
+        //    away, in its own temp. Copying at this point, not at the call,
+        //    matters when a later argument changes the source: in
+        //    `f(p, { p.x = 5; 0 })`, `f` must see the old `p.x`.
         for arg in args {
             self.expr(arg)?;
+            if let Ty::Struct(_) = arg.ty {
+                let temp = self.frame.arg_temps[&(arg as *const Expr)];
+                self.store_rax(arg.ty, "%rbp", temp, "the argument copy");
+                let lea = format!("leaq {temp}(%rbp), %rax");
+                self.emit(&format!("{lea:<27}# pass the copy's address"));
+            }
             self.push_rax();
         }
 
@@ -1141,13 +1157,13 @@ mod tests {
 
     #[test]
     fn structs_are_rejected_at_the_first_struct_value() {
-        let source = "struct P { x: i64 }\nfn f(p: P) {}\nfn main() {}";
+        let source = "struct P { x: i64 }\nfn f() -> P { P { x: 1 } }\nfn main() {}";
         let err = compile(source).unwrap_err();
         assert_eq!(
             err.message,
             "structs are not supported by codegen yet (phase 5)"
         );
-        // The parameter `p`.
-        assert_eq!(err.span, Span::new(25, 26));
+        // The function returning a struct.
+        assert_eq!(err.span.start, 20);
     }
 }
