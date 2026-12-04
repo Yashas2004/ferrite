@@ -2,11 +2,15 @@
 //!
 //! Pipeline:
 //!   source -> lexer -> parser -> typeck -> codegen -> `as` -> `ld`
+//!
+//! At `-O1`, constant folding (`fold`) runs on the typed tree before
+//! codegen. At `-O2`, the typed tree is folded, lowered to three-address
+//! code (`lower`), cleaned up and folded again on its control-flow graph
+//! (`cfg`), and turned into assembly by `tac_codegen`.
 
 mod asm;
 mod ast;
 mod ast_printer;
-#[allow(dead_code)]
 mod cfg;
 mod codegen;
 mod driver;
@@ -16,14 +20,12 @@ mod hir;
 mod hir_printer;
 mod layout;
 mod lexer;
-#[allow(dead_code)]
 mod lower;
 mod parser;
 mod peephole;
 mod span;
-// Until the -O2 pipeline is wired up, parts of the TAC IR are unused.
-#[allow(dead_code)]
 mod tac;
+mod tac_codegen;
 mod token;
 mod typeck;
 mod types;
@@ -48,6 +50,10 @@ Optimization:
   -O, -O1             optimize: fold constants, use immediate and memory
                       operands, fuse compares into branches, and clean up
                       the instructions with a peephole pass
+  -O2                 fold constants, lower to three-address code, clean
+                      up its control-flow graph and fold again, then
+                      generate code naively from it (not faster than -O1
+                      yet: there is no register allocation)
   -O0                 don't optimize (the default)
 
 Inspection (each stops after its own phase):
@@ -55,6 +61,7 @@ Inspection (each stops after its own phase):
   --ast               print the syntax tree
   --hir               print the type-checked tree
   --layout            print the memory layout of every struct
+  --tac               print the three-address code, after the -O2 passes
 
 Debugging:
   --debug-checks      make every function panic if %rsp is misaligned on
@@ -82,6 +89,7 @@ struct Args {
     print_ast: bool,
     print_hir: bool,
     print_layout: bool,
+    print_tac: bool,
     mode: Mode,
     output: Option<PathBuf>,
     codegen: codegen::Options,
@@ -103,6 +111,7 @@ fn parse_args() -> Result<Args, ExitCode> {
     let mut print_ast = false;
     let mut print_hir = false;
     let mut print_layout = false;
+    let mut print_tac = false;
     let mut emit_assembly = false;
     let mut run = false;
     let mut output = None;
@@ -115,10 +124,12 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--ast" => print_ast = true,
             "--hir" => print_hir = true,
             "--layout" => print_layout = true,
+            "--tac" => print_tac = true,
             "-S" => emit_assembly = true,
             "--run" => run = true,
             "--debug-checks" | "--check-stack-alignment" => codegen.debug_checks = true,
             "-O" | "-O1" => codegen.opt_level = 1,
+            "-O2" => codegen.opt_level = 2,
             "-O0" => codegen.opt_level = 0,
             "-o" => match args.next() {
                 Some(value) => output = Some(PathBuf::from(value)),
@@ -162,6 +173,7 @@ fn parse_args() -> Result<Args, ExitCode> {
         print_ast,
         print_hir,
         print_layout,
+        print_tac,
         mode,
         output,
         codegen,
@@ -242,6 +254,21 @@ fn compile(args: &Args) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if args.print_tac {
+        // The TAC as `-O2` would use it, whatever the `-O` level.
+        let functions = middle_end(&mut hir, path, &source);
+        let mut first = true;
+        for function in &functions {
+            if !first {
+                println!();
+            }
+            first = false;
+            let preds = cfg::analyze(function).preds;
+            print!("{}", tac::print_function(function, &preds));
+        }
+        return ExitCode::SUCCESS;
+    }
+
     if args.mode == Mode::Check {
         let count = program.items.len();
         let noun = if count == 1 { "item" } else { "items" };
@@ -249,14 +276,19 @@ fn compile(args: &Args) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if args.codegen.opt_level >= 1 {
-        // Warnings don't stop compilation.
-        for warning in fold::fold_program(&mut hir) {
-            eprint!("{}", warning.render(path, &source));
+    let generated = if args.codegen.opt_level >= 2 {
+        let functions = middle_end(&mut hir, path, &source);
+        codegen::generate_from_tac(&hir, &source, args.codegen, &functions)
+    } else {
+        if args.codegen.opt_level == 1 {
+            // Warnings don't stop compilation.
+            for warning in fold::fold_program(&mut hir) {
+                eprint!("{}", warning.render(path, &source));
+            }
         }
-    }
-
-    let asm = match codegen::generate(&hir, &source, args.codegen) {
+        codegen::generate(&hir, &source, args.codegen)
+    };
+    let asm = match generated {
         Ok(asm) => asm,
         Err(err) => {
             eprint!("{}", err.render(path, &source));
@@ -273,6 +305,31 @@ fn compile(args: &Args) -> ExitCode {
         }
         Mode::Run => build_and_run(args, &asm),
     }
+}
+
+/// The `-O2` middle end: folds the typed tree, lowers it to TAC, and runs
+/// the CFG passes on each function. Prints the warnings of both folders;
+/// both may warn about the same division, so each span is reported once.
+fn middle_end(hir: &mut hir::Program, path: &str, source: &str) -> Vec<tac::Function> {
+    let mut warnings = fold::fold_program(hir);
+    let mut functions = lower::lower_program(hir);
+    for function in &mut functions {
+        for warning in cfg::optimize(function) {
+            let mut seen = false;
+            for earlier in &warnings {
+                if earlier.span == warning.span {
+                    seen = true;
+                }
+            }
+            if !seen {
+                warnings.push(warning);
+            }
+        }
+    }
+    for warning in &warnings {
+        eprint!("{}", warning.render(path, source));
+    }
+    functions
 }
 
 fn write_assembly(args: &Args, asm: &str) -> ExitCode {

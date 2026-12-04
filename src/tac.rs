@@ -82,18 +82,6 @@ impl CmpOp {
         }
     }
 
-    /// The comparison that holds exactly when this one doesn't.
-    pub fn negate(self) -> CmpOp {
-        match self {
-            CmpOp::Eq => CmpOp::Ne,
-            CmpOp::Ne => CmpOp::Eq,
-            CmpOp::Lt => CmpOp::Ge,
-            CmpOp::Le => CmpOp::Gt,
-            CmpOp::Gt => CmpOp::Le,
-            CmpOp::Ge => CmpOp::Lt,
-        }
-    }
-
     pub fn evaluate(self, a: i64, b: i64) -> bool {
         match self {
             CmpOp::Eq => a == b,
@@ -510,23 +498,5 @@ bb2:  # preds: bb0
   unreachable
 ";
         assert_eq!(print_function(&function, &preds), expected);
-    }
-
-    #[test]
-    fn comparisons_negate() {
-        let all = [
-            CmpOp::Eq,
-            CmpOp::Ne,
-            CmpOp::Lt,
-            CmpOp::Le,
-            CmpOp::Gt,
-            CmpOp::Ge,
-        ];
-        for op in all {
-            assert_eq!(op.negate().negate(), op);
-            for (a, b) in [(1, 2), (2, 2), (3, 2)] {
-                assert_eq!(op.negate().evaluate(a, b), !op.evaluate(a, b));
-            }
-        }
     }
 }

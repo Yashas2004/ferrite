@@ -50,6 +50,8 @@ use crate::hir::{Block, ElseBranch, Expr, ExprKind, FnDef, FnId, LocalId, Progra
 use crate::layout::Layouts;
 use crate::peephole;
 use crate::span::{LineIndex, Span};
+use crate::tac;
+use crate::tac_codegen;
 use crate::types::Ty;
 
 /// Options that change the generated code.
@@ -71,13 +73,37 @@ pub struct Options {
     /// 0: plain stack-machine code. 1: also use immediate and memory
     /// operands, fuse compares into branches, and run the peephole pass.
     /// (Constant folding, the other part of `-O1`, runs on the HIR before
-    /// code generation; see `fold.rs`.)
+    /// code generation; see `fold.rs`.) 2: generate the bodies from TAC
+    /// (see `generate_from_tac`); the other parts are as at 0.
     pub opt_level: u8,
 }
 
 /// Generates the assembly for a whole program.
 pub fn generate(program: &Program, source: &str, options: Options) -> Result<String, CompileError> {
+    generate_with(program, source, options, None)
+}
+
+/// Generates the assembly for a whole program whose functions have been
+/// lowered to TAC (`-O2`): the bodies come from `tac_codegen.rs`, and the
+/// runtime, panic stubs and messages from here, as at the other levels.
+/// `functions` is in the order of `program.fns`.
+pub fn generate_from_tac(
+    program: &Program,
+    source: &str,
+    options: Options,
+    functions: &[tac::Function],
+) -> Result<String, CompileError> {
+    generate_with(program, source, options, Some(functions))
+}
+
+fn generate_with(
+    program: &Program,
+    source: &str,
+    options: Options,
+    tac: Option<&[tac::Function]>,
+) -> Result<String, CompileError> {
     let mut codegen = Codegen {
+        tac,
         program,
         struct_names: program.struct_names(),
         layouts: Layouts::compute(program),
@@ -297,6 +323,9 @@ impl FrameBuilder<'_> {
 
 struct Codegen<'a> {
     program: &'a Program,
+    /// At `-O2`, the functions lowered to TAC, which replace the
+    /// stack-machine code generated from `program`'s bodies.
+    tac: Option<&'a [tac::Function]>,
     struct_names: Vec<String>,
     layouts: Layouts,
     index: LineIndex<'a>,
@@ -467,8 +496,21 @@ impl<'a> Codegen<'a> {
         self.finish_lines();
 
         let program = self.program;
-        for (index, def) in program.fns.iter().enumerate() {
-            self.function(FnId(index), def)?;
+        if let Some(functions) = self.tac {
+            for (index, def) in program.fns.iter().enumerate() {
+                let heading = self.signature(def);
+                let lines = tac_codegen::function(
+                    &functions[index],
+                    heading,
+                    self.options,
+                    &mut self.used_panics,
+                );
+                self.out.extend(lines);
+            }
+        } else {
+            for (index, def) in program.fns.iter().enumerate() {
+                self.function(FnId(index), def)?;
+            }
         }
 
         self.panic_stubs();

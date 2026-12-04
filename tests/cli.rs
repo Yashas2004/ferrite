@@ -354,3 +354,73 @@ thread 'main' panicked: attempt to divide by zero
         "thread 'main' panicked: attempt to divide by zero\n"
     );
 }
+
+#[test]
+fn o2_warns_once_about_a_division_that_always_panics() {
+    // Both the HIR folder and the TAC folder see the division; the warning
+    // must still appear once.
+    let output = ferrite(&["tests/run/opt_literal_divide_by_zero.rs", "-O2", "--run"]);
+    let stderr = stderr(&output);
+    assert_eq!(
+        stderr.matches("warning: this operation will panic").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.ends_with("thread 'main' panicked: attempt to divide by zero\n"));
+    assert_eq!(stdout(&output), "exit status: 101\n");
+}
+
+#[test]
+fn tac_snapshot() {
+    let output = ferrite(&["examples/fib.rs", "--tac"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let expected = "\
+fn fib(n)
+
+bb0:  # entry
+  branch n < 2 then bb1 else bb2
+
+bb1:  # preds: bb0
+  t1 = n
+  jump bb3
+
+bb2:  # preds: bb0
+  t2 = n - 1
+  t3 = call fib(t2)
+  t4 = n - 2
+  t5 = call fib(t4)
+  t6 = t3 + t5
+  t1 = t6
+  jump bb3
+
+bb3:  # preds: bb1, bb2
+  ret = t1
+  return ret
+
+fn main()
+
+bb0:  # entry
+  t1 = call fib(10)
+  ret = t1
+  return ret
+";
+    assert_eq!(stdout(&output), expected);
+}
+
+#[test]
+fn o2_runs_the_examples() {
+    let examples = [
+        ("examples/fib.rs", 55),
+        ("examples/primes.rs", 25),
+        ("examples/rect.rs", 60),
+    ];
+    for (path, status) in examples {
+        let output = ferrite(&[path, "-O2", "--debug-checks", "--run"]);
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{path}: {}",
+            stderr(&output)
+        );
+    }
+}
