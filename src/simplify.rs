@@ -268,6 +268,51 @@ bb0:  # entry
     }
 
     #[test]
+    fn print_survives_dead_code_elimination() {
+        // print has no result to be dead, but its argument is live: only
+        // the side effect uses it.
+        check(
+            "fn f(a: i64) -> i64 { print(a * 2); a }\nfn main() {}",
+            "f",
+            eliminate_dead_code,
+            "\
+fn f(a)
+
+bb0:  # entry
+  t1 = a * 2
+  call _fe.print_i64(t1)
+  ret = a
+  return ret
+",
+            false,
+        );
+    }
+
+    #[test]
+    fn print_is_never_folded_away() {
+        // Folding reaches the arguments and the branch, but every print
+        // stays, in order, after every pass.
+        let mut function = lowered(
+            "fn main() { print(2 + 3); if 1 < 2 { print(false); } print(true); }",
+            "main",
+        );
+        optimize(&mut function);
+        assert_eq!(
+            print(&function),
+            "\
+fn main()
+
+bb0:  # entry
+  t1 = 5
+  call _fe.print_i64(t1)
+  call _fe.print_bool(0)
+  call _fe.print_bool(1)
+  return
+"
+        );
+    }
+
+    #[test]
     fn a_dead_division_goes_but_its_checks_stay() {
         check(
             "fn f(a: i64, b: i64) -> i64 { let q = a / b; a }\nfn main() {}",

@@ -552,6 +552,7 @@ impl<'a> Codegen<'a> {
                     heading,
                     self.options,
                     &mut self.used_panics,
+                    &mut self.used_routines,
                 );
                 self.out.extend(lines);
             }

@@ -41,11 +41,12 @@
 
 use crate::asm::{Cond, Gap, Inst, Line, Operand as Asm, Reg};
 use crate::ast::UnaryOp;
-use crate::codegen::{Options, Panic};
+use crate::codegen::{Options, Panic, Routine};
 use crate::peephole;
 use crate::regalloc::{self, Allocation, Location, Pool};
 use crate::tac::{
-    self, BinOp, BlockId, CmpOp, Function, Inst as Tac, Operand, Param, Slot, Terminator, VReg,
+    self, BinOp, BlockId, Callee, CmpOp, Function, Inst as Tac, Operand, Param, Slot, Terminator,
+    VReg,
 };
 
 /// System V integer argument registers, in order.
@@ -167,15 +168,18 @@ struct Backend<'f> {
     options: Options,
     lines: Vec<Line>,
     used_panics: &'f mut Vec<Panic>,
+    used_routines: &'f mut Vec<Routine>,
 }
 
 /// Generates one function. `heading` goes in the comment above it, and
-/// every panic the function can raise is added to `used_panics`.
+/// every panic the function can raise is added to `used_panics`, and
+/// every runtime routine it calls to `used_routines`.
 pub fn function(
     function: &Function,
     heading: String,
     options: Options,
     used_panics: &mut Vec<Panic>,
+    used_routines: &mut Vec<Routine>,
 ) -> Vec<Line> {
     let allocation = if options.no_regalloc {
         Allocation::naive(function)
@@ -190,6 +194,7 @@ pub fn function(
         options,
         lines: Vec::new(),
         used_panics,
+        used_routines,
     };
     backend.emit(Inst::Heading(heading));
     backend.prologue();
@@ -549,7 +554,7 @@ impl Backend<'_> {
         self.emit(Inst::Cmp(b, reg(a)));
     }
 
-    fn call(&mut self, dst: Option<VReg>, callee: &str, args: &[Operand], sret: Option<VReg>) {
+    fn call(&mut self, dst: Option<VReg>, callee: &Callee, args: &[Operand], sret: Option<VReg>) {
         // Argument words: the hidden return pointer, if any, then the
         // arguments.
         let mut words = Vec::new();
@@ -573,7 +578,12 @@ impl Backend<'_> {
         for index in 0..in_registers {
             self.load_into(words[index], ARG_REGISTERS[index]);
         }
-        self.emit(Inst::Call(format!("_fe_{callee}")));
+        if let Callee::Runtime(routine) = callee {
+            if !self.used_routines.contains(routine) {
+                self.used_routines.push(*routine);
+            }
+        }
+        self.emit(Inst::Call(callee.symbol()));
         if let Some(dst) = dst {
             self.finish(dst, Reg::Rax);
         }
@@ -985,7 +995,13 @@ mod tests {
             slots: Vec::new(),
         };
         let mut panics = Vec::new();
-        let lines = super::function(&function, "g".to_string(), ALLOCATED, &mut panics);
+        let lines = super::function(
+            &function,
+            "g".to_string(),
+            ALLOCATED,
+            &mut panics,
+            &mut Vec::new(),
+        );
         let out = crate::asm::emit(&lines);
         let body = body_of(&out, "g");
         let expected_end = ["jl .L.g.bb0", "jmp .L.g.bb1"];

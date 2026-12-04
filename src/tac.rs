@@ -23,7 +23,7 @@
 use std::fmt::Write;
 
 use crate::ast::{BinaryOp, UnaryOp};
-use crate::codegen::Panic;
+use crate::codegen::{Panic, Routine};
 use crate::span::Span;
 
 /// A virtual register: an index into `Function::vregs`.
@@ -151,7 +151,7 @@ pub enum Inst {
     /// to, as a hidden first argument, and returns that same address.
     Call {
         dst: Option<VReg>,
-        callee: String,
+        callee: Callee,
         args: Vec<Operand>,
         sret: Option<VReg>,
     },
@@ -159,6 +159,35 @@ pub enum Inst {
     /// through: it is the last instruction of its block, whose terminator
     /// is `Unreachable`. `span` is the operation that panics.
     Panic { panic: Panic, span: Span },
+}
+
+/// What a `Call` calls: a function of the program, or a runtime routine
+/// such as `print`'s. Either way it is a real call, with side effects
+/// and clobbering the caller-saved registers, so the passes that treat
+/// calls specially need no extra case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Callee {
+    Fn(String),
+    Runtime(Routine),
+}
+
+impl Callee {
+    /// The assembly symbol called.
+    pub fn symbol(&self) -> String {
+        match self {
+            Callee::Fn(name) => format!("_fe_{name}"),
+            Callee::Runtime(routine) => routine.symbol().to_string(),
+        }
+    }
+
+    /// The name `--tac` prints: a function's own name, or a routine's
+    /// symbol, which can't clash with one.
+    pub fn name(&self) -> String {
+        match self {
+            Callee::Fn(name) => name.clone(),
+            Callee::Runtime(routine) => routine.symbol().to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,7 +436,7 @@ pub fn print_inst(function: &Function, inst: &Inst) -> String {
             for arg in args {
                 printed.push(o(*arg));
             }
-            text.push_str(&format!("call {callee}({})", printed.join(", ")));
+            text.push_str(&format!("call {}({})", callee.name(), printed.join(", ")));
             if let Some(sret) = sret {
                 text.push_str(&format!(" sret {}", v(*sret)));
             }

@@ -533,6 +533,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn print_is_a_call_for_intervals() {
+        // A runtime routine clobbers the caller-saved registers like any
+        // function: a and c live across a print, so they can't use r10.
+        let source = "fn f(a: i64) -> i64 {\n\
+            let b = a * 2; print(b); let c = a + 1; print(c > 2); a + c }\n\
+            fn main() {}";
+        let function = optimized(source, "f");
+        let (linear, intervals) = compute_intervals(&function);
+        assert_eq!(linear.calls, [2, 5]);
+        assert_eq!(
+            describe(&function, &intervals),
+            [
+                "a [0, 6]*",
+                "b [1, 2]",
+                "c [3, 6]*",
+                "t3 [4, 5]",
+                "ret [6, 7]"
+            ]
+        );
+        let allocation = allocate(&function, &Pool::full());
+        for interval in &allocation.intervals {
+            if interval.crosses_call {
+                let location = allocation.locations[interval.vreg.0 as usize];
+                assert_ne!(location, Some(Location::Reg(Reg::R10)));
+            }
+        }
+    }
+
     /// Every function of `source`, through every -O2 pass.
     fn optimized_all(source: &str) -> Vec<Function> {
         let tokens = tokenize(source).unwrap();

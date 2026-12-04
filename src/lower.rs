@@ -27,12 +27,13 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
-use crate::codegen::Panic;
+use crate::codegen::{Panic, Routine};
 use crate::hir::{Block, ElseBranch, Expr, ExprKind, FnDef, LocalId, Program, StmtKind};
 use crate::layout::Layouts;
 use crate::span::Span;
 use crate::tac::{
-    self, BinOp, BlockId, CmpOp, Function, Inst, Operand, Param, Slot, SlotInfo, Terminator, VReg,
+    self, BinOp, BlockId, Callee, CmpOp, Function, Inst, Operand, Param, Slot, SlotInfo,
+    Terminator, VReg,
 };
 use crate::types::Ty;
 
@@ -418,7 +419,16 @@ impl<'a> Lowerer<'a> {
     fn expr(&mut self, expr: &Expr) -> Value {
         match &expr.kind {
             ExprKind::IntLit(value) => Value::Scalar(Operand::Imm(*value)),
-            ExprKind::Print(_) => unimplemented!("print in TAC"),
+            ExprKind::Print(arg) => {
+                let value = self.operand(arg);
+                self.emit(Inst::Call {
+                    dst: None,
+                    callee: Callee::Runtime(Routine::print_for(arg.ty)),
+                    args: vec![value],
+                    sret: None,
+                });
+                Value::Nothing
+            }
             ExprKind::BoolLit(value) => Value::Scalar(Operand::Imm(if *value { 1 } else { 0 })),
             ExprKind::UnitLit => Value::Nothing,
             ExprKind::Local(id) => match self.homes[id.0] {
@@ -810,7 +820,7 @@ impl<'a> Lowerer<'a> {
             let sret = self.slot_addr(slot);
             self.emit(Inst::Call {
                 dst: None,
-                callee,
+                callee: Callee::Fn(callee),
                 args: operands,
                 sret: Some(sret),
             });
@@ -824,7 +834,7 @@ impl<'a> Lowerer<'a> {
         };
         self.emit(Inst::Call {
             dst,
-            callee,
+            callee: Callee::Fn(callee),
             args: operands,
             sret: None,
         });
