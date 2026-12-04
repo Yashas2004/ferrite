@@ -69,12 +69,21 @@ pub fn generate(program: &Program, source: &str, options: Options) -> Result<Str
 /// `.rodata` and a small stub that passes the message to `_fe.panic`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Panic {
+    DivideByZero,
+    RemainderByZero,
+    DivideOverflow,
+    RemainderOverflow,
     MisalignedStack,
 }
 
 impl Panic {
+    /// The message, worded as in Rust.
     fn message(self) -> &'static str {
         match self {
+            Panic::DivideByZero => "attempt to divide by zero",
+            Panic::RemainderByZero => "attempt to calculate the remainder with a divisor of zero",
+            Panic::DivideOverflow => "attempt to divide with overflow",
+            Panic::RemainderOverflow => "attempt to calculate the remainder with overflow",
             Panic::MisalignedStack => "misaligned stack",
         }
     }
@@ -83,6 +92,10 @@ impl Panic {
     /// and `.L.msg.<name>` for the message.
     fn name(self) -> &'static str {
         match self {
+            Panic::DivideByZero => "divide_by_zero",
+            Panic::RemainderByZero => "remainder_by_zero",
+            Panic::DivideOverflow => "divide_overflow",
+            Panic::RemainderOverflow => "remainder_overflow",
             Panic::MisalignedStack => "misaligned_stack",
         }
     }
@@ -642,7 +655,25 @@ impl<'a> Codegen<'a> {
     }
 
     /// %rax = %rax / %rdi or %rax % %rdi, truncating toward zero like Rust.
+    ///
+    /// `idiv` traps (SIGFPE) on a zero divisor and on i64::MIN / -1, whose
+    /// result does not fit. Rust panics in both cases, even in release
+    /// builds, so we check first and call the matching panic.
     fn division(&mut self, op: BinaryOp) {
+        let (by_zero, overflow) = if op == BinaryOp::Div {
+            (Panic::DivideByZero, Panic::DivideOverflow)
+        } else {
+            (Panic::RemainderByZero, Panic::RemainderOverflow)
+        };
+        let ok = self.new_label("div_ok");
+        self.emit("testq %rdi, %rdi");
+        self.emit_panic_jump("jz", by_zero);
+        self.emit("cmpq $-1, %rdi");
+        self.emit(&format!("jne {ok}"));
+        self.emit("movabsq $-9223372036854775808, %rcx");
+        self.emit("cmpq %rcx, %rax");
+        self.emit_panic_jump("je", overflow);
+        self.emit_label(&ok);
         self.emit("cqo                        # sign-extend %rax into %rdx:%rax");
         self.emit("idivq %rdi                 # quotient in %rax, remainder in %rdx");
         if op == BinaryOp::Rem {
