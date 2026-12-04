@@ -1,16 +1,28 @@
-//! The `-O2` backend: x86-64 assembly from TAC, done as naively as
-//! possible.
+//! The `-O2` backend: x86-64 assembly from TAC.
 //!
-//! - Every vreg has its own 8-byte home in the frame, and every slot its
-//!   own region. Nothing is shared, and nothing lives in a register across
-//!   instructions.
-//! - Each TAC instruction loads its operands from their homes into scratch
-//!   registers (%rax, %rcx, %rdx, %r11), does its work, and stores the
-//!   result back to the destination's home.
-//! - The frame size is computed once, up front, and %rsp never moves after
-//!   the prologue: there are no pushes. Arguments beyond the sixth are
-//!   written to an outgoing-argument area at the bottom of the frame, big
-//!   enough for the call that needs the most.
+//! The register allocator (`regalloc.rs`) gives every vreg a location: a
+//! register, or a spill slot in the frame. Each TAC instruction then
+//! becomes a few machine instructions:
+//!
+//! - An operand in a register, or an immediate that fits in 32 bits, is
+//!   used in place: `cmpq $2, %rbx`, `addq %r12, %rbx`, `movq %rbx, %rdi`.
+//! - A spilled operand (or a 64-bit immediate) is loaded into a scratch
+//!   register first: %rax, %rcx, %rdx and %r11, which the allocator never
+//!   hands out.
+//! - A result is computed in its destination's register, or in a scratch
+//!   register and then stored to its spill slot.
+//!
+//! With `--no-regalloc`, every vreg is spilled to its own slot, as in the
+//! naive backend of phase 7a: each instruction loads its operands, works,
+//! and stores its result back.
+//!
+//! Structs always live in frame slots (`Slot`), never in registers; only
+//! their addresses are vregs.
+//!
+//! The frame size is computed once, up front, and %rsp never moves after
+//! the prologue: there are no pushes but the prologue's. Arguments beyond
+//! the sixth are written to an outgoing-argument area at the bottom of the
+//! frame, big enough for the call that needs the most.
 //!
 //! The calling convention is the one `codegen.rs` uses, so functions from
 //! either backend could call each other: the first six argument words in
@@ -19,16 +31,13 @@
 //! through a hidden pointer in %rdi (which shifts every argument one word
 //! later) and returned in %rax.
 //!
-//! The output then goes through the peephole pass, which mostly removes
-//! reloads of a value just stored.
-//!
-//! Register allocation would be the next step: this backend is a baseline
-//! that is correct and easy to check, not fast.
+//! The output then goes through the peephole pass.
 
 use crate::asm::{Cond, Gap, Inst, Line, Operand as Asm, Reg};
 use crate::ast::UnaryOp;
 use crate::codegen::{Options, Panic};
 use crate::peephole;
+use crate::regalloc::{self, Allocation, Location, Pool};
 use crate::tac::{
     self, BinOp, BlockId, CmpOp, Function, Inst as Tac, Operand, Param, Slot, Terminator, VReg,
 };
@@ -41,8 +50,8 @@ const POISON: u64 = 0xDEAD_BEEF_DEAD_BEEF;
 
 /// Where everything lives in a function's frame.
 struct Frame {
-    /// `vregs[i]` is the %rbp offset of vreg i.
-    vregs: Vec<i64>,
+    /// `spills[i]` is the %rbp offset of spill slot i.
+    spills: Vec<i64>,
     /// `slots[i]` is the %rbp offset of the start of slot i.
     slots: Vec<i64>,
     /// The size of the frame, a multiple of 16.
@@ -52,14 +61,38 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(function: &Function) -> Frame {
+    fn new(function: &Function, allocation: &Allocation) -> Frame {
         let mut used = 0;
         let mut description = Vec::new();
-        let mut vregs = Vec::new();
-        for name in &function.vregs {
+
+        // The vregs in each spill slot and in each register, by name.
+        let mut spilled: Vec<Vec<String>> = vec![Vec::new(); allocation.spill_slots];
+        let mut in_registers: Vec<(Reg, Vec<String>)> = Vec::new();
+        for (index, location) in allocation.locations.iter().enumerate() {
+            let name = function.vregs[index].clone();
+            match location {
+                Some(Location::Spill(slot)) => spilled[*slot].push(name),
+                Some(Location::Reg(reg)) => {
+                    let mut found = false;
+                    for (other, names) in &mut in_registers {
+                        if other == reg {
+                            names.push(name.clone());
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        in_registers.push((*reg, vec![name]));
+                    }
+                }
+                None => {}
+            }
+        }
+
+        let mut spills = Vec::new();
+        for names in &spilled {
             used += 8;
-            vregs.push(-(used as i64));
-            description.push(format!("{:<5} {name}", -(used as i64)));
+            spills.push(-(used as i64));
+            description.push(format!("{:<5} {}", -(used as i64), names.join(", ")));
         }
         let mut slots = Vec::new();
         for slot in &function.slots {
@@ -77,9 +110,12 @@ impl Frame {
         if outgoing > 0 {
             description.push(format!("0(%rsp) outgoing arguments: {outgoing} bytes"));
         }
+        for (reg, names) in &in_registers {
+            description.push(format!("{:<5} {}", reg.name(), names.join(", ")));
+        }
         let size = round_up_to_16(used + outgoing);
         Frame {
-            vregs,
+            spills,
             slots,
             size,
             description,
@@ -103,10 +139,20 @@ fn max_stack_args(function: &Function) -> usize {
 
 struct Backend<'f> {
     function: &'f Function,
+    allocation: Allocation,
     frame: Frame,
     options: Options,
     lines: Vec<Line>,
     used_panics: &'f mut Vec<Panic>,
+}
+
+/// The registers the allocator may use. Only %r10 for now: it is
+/// caller-saved, so using it needs no save and restore.
+fn pool() -> Pool {
+    Pool {
+        callee_saved: Vec::new(),
+        caller_saved: regalloc::CALLER_SAVED.to_vec(),
+    }
 }
 
 /// Generates one function. `heading` goes in the comment above it, and
@@ -117,9 +163,16 @@ pub fn function(
     options: Options,
     used_panics: &mut Vec<Panic>,
 ) -> Vec<Line> {
+    let allocation = if options.no_regalloc {
+        Allocation::naive(function)
+    } else {
+        regalloc::allocate(function, &pool())
+    };
+    let frame = Frame::new(function, &allocation);
     let mut backend = Backend {
         function,
-        frame: Frame::new(function),
+        allocation,
+        frame,
         options,
         lines: Vec::new(),
         used_panics,
@@ -170,21 +223,47 @@ impl Backend<'_> {
         format!(".L.{}.bb{}", self.function.name, id.0)
     }
 
-    fn home(&self, vreg: VReg) -> Asm {
-        rbp(self.frame.vregs[vreg.0 as usize])
-    }
-
     fn slot_offset(&self, slot: Slot) -> i64 {
         self.frame.slots[slot.0 as usize]
     }
 
-    /// Loads an operand into a scratch register.
-    fn load(&mut self, operand: Operand, target: Reg) {
+    // ---- Operands ------------------------------------------------------
+
+    /// The register `vreg` lives in, if it isn't spilled.
+    fn reg_of(&self, vreg: VReg) -> Option<Reg> {
+        match self.allocation.location(vreg) {
+            Location::Reg(reg) => Some(reg),
+            Location::Spill(_) => None,
+        }
+    }
+
+    /// The frame slot of a spilled vreg.
+    fn spill_home(&self, vreg: VReg) -> Asm {
+        match self.allocation.location(vreg) {
+            Location::Spill(slot) => rbp(self.frame.spills[slot]),
+            Location::Reg(reg) => unreachable!("{:?} is in {reg:?}", vreg),
+        }
+    }
+
+    /// Is `operand` a vreg that lives in `target`?
+    fn is_in(&self, operand: Operand, target: Reg) -> bool {
         match operand {
-            Operand::VReg(vreg) => {
-                let home = self.home(vreg);
-                self.emit(Inst::Mov(home, reg(target)));
-            }
+            Operand::VReg(vreg) => self.reg_of(vreg) == Some(target),
+            Operand::Imm(_) => false,
+        }
+    }
+
+    /// Puts the value of `operand` in `target`.
+    fn load_into(&mut self, operand: Operand, target: Reg) {
+        match operand {
+            Operand::VReg(vreg) => match self.reg_of(vreg) {
+                // The peephole pass drops it if `reg` is `target`.
+                Some(reg) => self.emit(Inst::Mov(Asm::Reg(reg), Asm::Reg(target))),
+                None => {
+                    let home = self.spill_home(vreg);
+                    self.emit(Inst::Mov(home, Asm::Reg(target)));
+                }
+            },
             Operand::Imm(value) if fits_in_32_bits(value) => {
                 self.emit(Inst::Mov(imm(value), reg(target)));
             }
@@ -192,11 +271,59 @@ impl Backend<'_> {
         }
     }
 
-    /// Stores a scratch register to a vreg's home.
-    fn store(&mut self, source: Reg, vreg: VReg) {
-        let home = self.home(vreg);
-        self.emit(Inst::Mov(reg(source), home));
+    /// `operand` as an instruction operand: its register, or an immediate
+    /// that fits in 32 bits, used in place. A spilled vreg or a 64-bit
+    /// immediate is loaded into `scratch` first.
+    fn operand(&mut self, operand: Operand, scratch: Reg) -> Asm {
+        match operand {
+            Operand::VReg(vreg) => {
+                if let Some(reg) = self.reg_of(vreg) {
+                    return Asm::Reg(reg);
+                }
+            }
+            Operand::Imm(value) => {
+                if fits_in_32_bits(value) {
+                    return imm(value);
+                }
+            }
+        }
+        self.load_into(operand, scratch);
+        Asm::Reg(scratch)
     }
+
+    /// `operand` in a register: its own, or `scratch` after loading it.
+    fn operand_reg(&mut self, operand: Operand, scratch: Reg) -> Reg {
+        if let Operand::VReg(vreg) = operand {
+            if let Some(reg) = self.reg_of(vreg) {
+                return reg;
+            }
+        }
+        self.load_into(operand, scratch);
+        scratch
+    }
+
+    /// The register to compute `dst` in: its own, or `scratch` if it is
+    /// spilled.
+    fn result_reg(&self, dst: VReg, scratch: Reg) -> Reg {
+        self.reg_of(dst).unwrap_or(scratch)
+    }
+
+    /// Moves a result computed in `source` to `dst`, if it isn't there.
+    fn finish(&mut self, dst: VReg, source: Reg) {
+        match self.reg_of(dst) {
+            Some(reg) => {
+                if reg != source {
+                    self.emit(Inst::Mov(Asm::Reg(source), Asm::Reg(reg)));
+                }
+            }
+            None => {
+                let home = self.spill_home(dst);
+                self.emit(Inst::Mov(Asm::Reg(source), home));
+            }
+        }
+    }
+
+    // ---- Prologue -----------------------------------------------------
 
     /// Copies `size` bytes, a word at a time through %r11.
     fn copy_words(&mut self, size: usize, from: Reg, from_offset: i64, to: Reg, to_offset: i64) {
@@ -231,11 +358,15 @@ impl Backend<'_> {
             self.jump_to_panic(Some(Cond::Nz), Panic::MisalignedStack);
         }
 
+        // Move the parameters to their locations. None of those is an
+        // argument register (the allocator never hands those out), so no
+        // move can overwrite an argument still to be read, and the moves
+        // can go in any order.
+        //
         // The hidden return pointer is argument word 0.
         let mut hidden = 0;
         if let Some(sret) = self.function.sret {
-            let home = self.home(sret);
-            self.emit_with(Inst::Mov(reg(Reg::Rdi), home), "hidden return pointer");
+            self.move_incoming(reg(Reg::Rdi), sret, "hidden return pointer".to_string());
             hidden = 1;
         }
         let params = self.function.params.clone();
@@ -248,17 +379,8 @@ impl Backend<'_> {
             };
             match *param {
                 Param::Scalar(vreg) => {
-                    let name = self.function.vreg_name(vreg).to_string();
-                    let home = self.home(vreg);
-                    if index < ARG_REGISTERS.len() {
-                        self.emit_with(Inst::Mov(incoming, home), format!("parameter {name}"));
-                    } else {
-                        self.emit_with(
-                            Inst::Mov(incoming, reg(Reg::Rax)),
-                            format!("parameter {name}"),
-                        );
-                        self.emit(Inst::Mov(reg(Reg::Rax), home));
-                    }
+                    let what = format!("parameter {}", self.function.vreg_name(vreg));
+                    self.move_incoming(incoming, vreg, what);
                 }
                 Param::Struct(slot) => {
                     // Copy the caller's copy into our own slot, through
@@ -277,6 +399,26 @@ impl Backend<'_> {
         }
     }
 
+    /// Moves an incoming argument word (a register, or a slot of the
+    /// caller's frame) to `vreg`'s location.
+    fn move_incoming(&mut self, incoming: Asm, vreg: VReg, what: String) {
+        match self.reg_of(vreg) {
+            Some(target) => self.emit_with(Inst::Mov(incoming, reg(target)), what),
+            None => {
+                let home = self.spill_home(vreg);
+                if let Asm::Reg(_) = incoming {
+                    self.emit_with(Inst::Mov(incoming, home), what);
+                } else {
+                    // Memory to memory goes through %rax.
+                    self.emit_with(Inst::Mov(incoming, reg(Reg::Rax)), what);
+                    self.emit(Inst::Mov(reg(Reg::Rax), home));
+                }
+            }
+        }
+    }
+
+    // ---- Blocks and instructions --------------------------------------
+
     fn block(&mut self, id: BlockId) {
         let label = self.label(id);
         self.emit(Inst::Label(label));
@@ -293,61 +435,45 @@ impl Backend<'_> {
 
     fn inst(&mut self, inst: &Tac) {
         match inst {
-            Tac::Copy { dst, src } => {
-                self.load(*src, Reg::Rax);
-                self.store(Reg::Rax, *dst);
-            }
-            Tac::BinOp { dst, op, a, b, .. } => {
-                self.load(*a, Reg::Rax);
-                self.load(*b, Reg::Rcx);
-                match op {
-                    BinOp::Add => self.emit(Inst::Add(reg(Reg::Rcx), reg(Reg::Rax))),
-                    BinOp::Sub => self.emit(Inst::Sub(reg(Reg::Rcx), reg(Reg::Rax))),
-                    BinOp::Mul => self.emit(Inst::Imul(reg(Reg::Rcx), reg(Reg::Rax))),
-                    BinOp::Div | BinOp::Rem => {
-                        // The checks are branches before this: the divisor
-                        // is neither 0 nor -1 with a dividend of i64::MIN.
-                        self.emit(Inst::Cqo);
-                        self.emit(Inst::Idiv(reg(Reg::Rcx)));
-                        if *op == BinOp::Rem {
-                            self.emit(Inst::Mov(reg(Reg::Rdx), reg(Reg::Rax)));
-                        }
-                    }
-                    BinOp::Cmp(cmp) => {
-                        self.emit(Inst::Cmp(reg(Reg::Rcx), reg(Reg::Rax)));
-                        self.emit(Inst::Setcc(condition(*cmp), Reg::Al));
-                        self.emit(Inst::Movzb(Reg::Al, Reg::Rax));
-                    }
+            Tac::Copy { dst, src } => match self.reg_of(*dst) {
+                Some(target) => self.load_into(*src, target),
+                None => {
+                    let value = self.operand(*src, Reg::Rax);
+                    let home = self.spill_home(*dst);
+                    self.emit(Inst::Mov(value, home));
                 }
-                self.store(Reg::Rax, *dst);
-            }
+            },
+            Tac::BinOp { dst, op, a, b, .. } => self.binary(*dst, *op, *a, *b),
             Tac::Unary { dst, op, a } => {
-                self.load(*a, Reg::Rax);
+                let target = self.result_reg(*dst, Reg::Rax);
+                self.load_into(*a, target);
                 match op {
-                    UnaryOp::Neg => self.emit(Inst::Neg(reg(Reg::Rax))),
-                    UnaryOp::Not => self.emit(Inst::Xor(imm(1), reg(Reg::Rax))),
+                    UnaryOp::Neg => self.emit(Inst::Neg(reg(target))),
+                    UnaryOp::Not => self.emit(Inst::Xor(imm(1), reg(target))),
                 }
-                self.store(Reg::Rax, *dst);
+                self.finish(*dst, target);
             }
             Tac::Load { dst, addr, offset } => {
-                self.load(Operand::VReg(*addr), Reg::Rax);
-                self.emit(Inst::Mov(Asm::mem(Reg::Rax, *offset), reg(Reg::Rax)));
-                self.store(Reg::Rax, *dst);
+                let base = self.operand_reg(Operand::VReg(*addr), Reg::Rax);
+                let target = self.result_reg(*dst, Reg::Rax);
+                self.emit(Inst::Mov(Asm::mem(base, *offset), reg(target)));
+                self.finish(*dst, target);
             }
             Tac::Store { addr, offset, src } => {
-                self.load(Operand::VReg(*addr), Reg::Rax);
-                self.load(*src, Reg::Rcx);
-                self.emit(Inst::Mov(reg(Reg::Rcx), Asm::mem(Reg::Rax, *offset)));
+                let base = self.operand_reg(Operand::VReg(*addr), Reg::Rax);
+                let value = self.operand(*src, Reg::Rcx);
+                self.emit(Inst::Mov(value, Asm::mem(base, *offset)));
             }
             Tac::SlotAddr { dst, slot } => {
                 let offset = self.slot_offset(*slot);
-                self.emit(Inst::Lea(rbp(offset), Reg::Rax));
-                self.store(Reg::Rax, *dst);
+                let target = self.result_reg(*dst, Reg::Rax);
+                self.emit(Inst::Lea(rbp(offset), target));
+                self.finish(*dst, target);
             }
             Tac::CopyBytes { dst, src, size } => {
-                self.load(Operand::VReg(*dst), Reg::Rax);
-                self.load(Operand::VReg(*src), Reg::Rcx);
-                self.copy_words(*size, Reg::Rcx, 0, Reg::Rax, 0);
+                let to = self.operand_reg(Operand::VReg(*dst), Reg::Rax);
+                let from = self.operand_reg(Operand::VReg(*src), Reg::Rcx);
+                self.copy_words(*size, from, 0, to, 0);
             }
             Tac::Call {
                 dst,
@@ -357,6 +483,52 @@ impl Backend<'_> {
             } => self.call(*dst, callee, args, *sret),
             Tac::Panic { panic, .. } => self.jump_to_panic(None, *panic),
         }
+    }
+
+    fn binary(&mut self, dst: VReg, op: BinOp, a: Operand, b: Operand) {
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                // Compute in dst's register, unless b lives there: then
+                // loading a into it would destroy b. %rax then.
+                let target = match self.reg_of(dst) {
+                    Some(own) if !self.is_in(b, own) => own,
+                    _ => Reg::Rax,
+                };
+                self.load_into(a, target);
+                let b = self.operand(b, Reg::Rcx);
+                match op {
+                    BinOp::Add => self.emit(Inst::Add(b, reg(target))),
+                    BinOp::Sub => self.emit(Inst::Sub(b, reg(target))),
+                    _ => self.emit(Inst::Imul(b, reg(target))),
+                }
+                self.finish(dst, target);
+            }
+            BinOp::Div | BinOp::Rem => {
+                // The checks are branches before this: the divisor is
+                // neither 0 nor -1 with a dividend of i64::MIN. `idivq`
+                // divides %rdx:%rax, which no vreg lives in, by a register.
+                self.load_into(a, Reg::Rax);
+                let divisor = self.operand_reg(b, Reg::Rcx);
+                self.emit(Inst::Cqo);
+                self.emit(Inst::Idiv(reg(divisor)));
+                let result = if op == BinOp::Rem { Reg::Rdx } else { Reg::Rax };
+                self.finish(dst, result);
+            }
+            BinOp::Cmp(cmp) => {
+                self.compare(a, b);
+                self.emit(Inst::Setcc(condition(cmp), Reg::Al));
+                let target = self.result_reg(dst, Reg::Rax);
+                self.emit(Inst::Movzb(Reg::Al, target));
+                self.finish(dst, target);
+            }
+        }
+    }
+
+    /// `cmpq b, a`: sets the flags for `a op b`.
+    fn compare(&mut self, a: Operand, b: Operand) {
+        let a = self.operand_reg(a, Reg::Rax);
+        let b = self.operand(b, Reg::Rcx);
+        self.emit(Inst::Cmp(b, reg(a)));
     }
 
     fn call(&mut self, dst: Option<VReg>, callee: &str, args: &[Operand], sret: Option<VReg>) {
@@ -371,19 +543,21 @@ impl Backend<'_> {
         // Words past the sixth go to the outgoing area, the 7th at 0(%rsp).
         let mut index = ARG_REGISTERS.len();
         while index < words.len() {
-            self.load(words[index], Reg::Rax);
+            let value = self.operand(words[index], Reg::Rax);
             let offset = 8 * (index - ARG_REGISTERS.len()) as i64;
-            self.emit(Inst::Mov(reg(Reg::Rax), Asm::mem(Reg::Rsp, offset)));
+            self.emit(Inst::Mov(value, Asm::mem(Reg::Rsp, offset)));
             index += 1;
         }
-        // Then the register words, straight from their homes.
+        // Then the register words. No vreg lives in an argument register,
+        // so loading one can't overwrite another still to be read: the
+        // order doesn't matter.
         let in_registers = words.len().min(ARG_REGISTERS.len());
         for index in 0..in_registers {
-            self.load(words[index], ARG_REGISTERS[index]);
+            self.load_into(words[index], ARG_REGISTERS[index]);
         }
         self.emit(Inst::Call(format!("_fe_{callee}")));
         if let Some(dst) = dst {
-            self.store(Reg::Rax, dst);
+            self.finish(dst, Reg::Rax);
         }
     }
 
@@ -412,9 +586,7 @@ impl Backend<'_> {
                 then_bb,
                 else_bb,
             } => {
-                self.load(*a, Reg::Rax);
-                self.load(*b, Reg::Rcx);
-                self.emit(Inst::Cmp(reg(Reg::Rcx), reg(Reg::Rax)));
+                self.compare(*a, *b);
                 let then_label = self.label(*then_bb);
                 let else_label = self.label(*else_bb);
                 self.emit(Inst::Jcc(condition(*op), then_label));
@@ -422,7 +594,7 @@ impl Backend<'_> {
             }
             Terminator::Return(value) => {
                 if let Some(value) = value {
-                    self.load(*value, Reg::Rax);
+                    self.load_into(*value, Reg::Rax);
                 }
                 self.epilogue();
             }
@@ -487,29 +659,39 @@ mod tests {
     use crate::parser::parse_program;
     use crate::typeck::check_program;
 
-    /// TAC for `source`, after the CFG passes.
+    /// TAC for `source`, after every -O2 pass.
     fn tac(source: &str) -> Vec<Function> {
         let tokens = tokenize(source).unwrap();
         let hir = check_program(&parse_program(&tokens).unwrap()).unwrap();
         let mut functions = lower_program(&hir);
         for function in &mut functions {
             crate::cfg::optimize(function);
+            crate::simplify::optimize(function);
         }
         functions
     }
 
-    /// The whole program at `-O2`.
-    fn asm(source: &str, debug_checks: bool) -> String {
+    const NAIVE: Options = Options {
+        debug_checks: false,
+        opt_level: 2,
+        no_regalloc: true,
+    };
+
+    const ALLOCATED: Options = Options {
+        debug_checks: false,
+        opt_level: 2,
+        no_regalloc: false,
+    };
+
+    /// The whole program at `-O2`, with `options`.
+    fn asm(source: &str, options: Options) -> String {
         let tokens = tokenize(source).unwrap();
         let hir = check_program(&parse_program(&tokens).unwrap()).unwrap();
         let mut functions = lower_program(&hir);
         for function in &mut functions {
             crate::cfg::optimize(function);
+            crate::simplify::optimize(function);
         }
-        let options = Options {
-            debug_checks,
-            opt_level: 2,
-        };
         codegen::generate_from_tac(&hir, source, options, &functions).unwrap()
     }
 
@@ -539,40 +721,56 @@ mod tests {
         lines
     }
 
+    fn has(body: &[String], line: &str) -> bool {
+        body.contains(&line.to_string())
+    }
+
+    const FIB: &str = "fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\n\
+                       fn main() -> i64 { fib(10) }";
+
     #[test]
-    fn every_vreg_and_slot_has_its_own_home() {
+    fn every_spill_slot_and_struct_slot_has_its_own_region() {
         let functions = tac("struct P { x: i64, y: i64 }\n\
              fn f(a: i64, p: P) -> i64 { let q = P { x: a, y: p.x }; q.y + a }\n\
              fn main() {}");
         let function = &functions[0];
-        let frame = Frame::new(function);
-        // [start, end) byte ranges below %rbp.
-        let mut regions = Vec::new();
-        for offset in &frame.vregs {
-            regions.push((*offset, *offset + 8));
-        }
-        for (index, offset) in frame.slots.iter().enumerate() {
-            regions.push((*offset, *offset + function.slots[index].size as i64));
-        }
-        assert_eq!(regions.len(), function.vregs.len() + function.slots.len());
-        for (i, a) in regions.iter().enumerate() {
-            assert!(a.1 <= 0, "{a:?} is above %rbp");
-            assert!(-a.0 <= frame.size as i64, "{a:?} is outside the frame");
-            for b in &regions[i + 1..] {
-                assert!(a.1 <= b.0 || b.1 <= a.0, "{a:?} and {b:?} overlap");
+        let tiny = Pool {
+            callee_saved: Vec::new(),
+            caller_saved: vec![Reg::R10],
+        };
+        for allocation in [
+            Allocation::naive(function),
+            regalloc::allocate(function, &tiny),
+        ] {
+            let frame = Frame::new(function, &allocation);
+            // [start, end) byte ranges below %rbp.
+            let mut regions = Vec::new();
+            for offset in &frame.spills {
+                regions.push((*offset, *offset + 8));
             }
+            for (index, offset) in frame.slots.iter().enumerate() {
+                regions.push((*offset, *offset + function.slots[index].size as i64));
+            }
+            assert_eq!(regions.len(), allocation.spill_slots + function.slots.len());
+            for (i, a) in regions.iter().enumerate() {
+                assert!(a.1 <= 0, "{a:?} is above %rbp");
+                assert!(-a.0 <= frame.size as i64, "{a:?} is outside the frame");
+                for b in &regions[i + 1..] {
+                    assert!(a.1 <= b.0 || b.1 <= a.0, "{a:?} and {b:?} overlap");
+                }
+            }
+            assert_eq!(frame.size % 16, 0);
         }
-        assert_eq!(frame.size % 16, 0);
+        // Naively, every vreg has a slot of its own.
+        assert_eq!(
+            Allocation::naive(function).spill_slots,
+            function.vregs.len()
+        );
     }
 
     #[test]
-    fn instructions_go_through_scratch_registers_without_pushes() {
-        let out = asm(
-            "fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\n\
-             fn main() -> i64 { fib(10) }",
-            false,
-        );
-        let body = body_of(&out, "fib");
+    fn naive_code_goes_through_the_frame_without_pushes() {
+        let body = body_of(&asm(FIB, NAIVE), "fib");
         let mut pushes = 0;
         for line in &body {
             if line.starts_with("pushq") || line.starts_with("popq") {
@@ -580,51 +778,50 @@ mod tests {
             }
         }
         assert_eq!(pushes, 2, "only %rbp is pushed and popped: {body:#?}");
-        assert!(body.contains(&"cmpq %rcx, %rax".to_string()));
-        assert!(body.contains(&"jl .L.fib.bb1".to_string()));
-        assert!(body.contains(&"call _fe_fib".to_string()));
-        assert!(body.contains(&"subq $64, %rsp".to_string()));
+        assert!(has(&body, "movq %rdi, -8(%rbp)"), "{body:#?}");
+        assert!(has(&body, "movq -8(%rbp), %rax"), "{body:#?}");
+        assert!(has(&body, "cmpq $2, %rax"), "{body:#?}");
+        assert!(has(&body, "call _fe_fib"), "{body:#?}");
     }
 
     #[test]
     fn stack_arguments_go_to_the_outgoing_area() {
-        let out = asm(
-            "fn f(a: i64, b: i64, c: i64, d: i64, e: i64, g: i64, h: i64, i: i64) -> i64 { h - i }\n\
-             fn main() -> i64 { f(1, 2, 3, 4, 5, 6, 7, 8) }",
-            false,
-        );
-        let main = body_of(&out, "main");
-        assert!(main.contains(&"movq $7, %rax".to_string()));
-        assert!(main.contains(&"movq %rax, 0(%rsp)".to_string()));
-        assert!(main.contains(&"movq $8, %rax".to_string()));
-        assert!(main.contains(&"movq %rax, 8(%rsp)".to_string()));
-        assert!(main.contains(&"movq $6, %r9".to_string()));
-        assert!(out.contains("0(%rsp) outgoing arguments: 16 bytes"));
-        let f = body_of(&out, "f");
-        assert!(f.contains(&"movq 16(%rbp), %rax".to_string()));
-        assert!(f.contains(&"movq 24(%rbp), %rax".to_string()));
+        let source = "fn f(a: i64, b: i64, c: i64, d: i64, e: i64, g: i64, h: i64, i: i64) -> i64 { h - i }\n\
+             fn main() -> i64 { f(1, 2, 3, 4, 5, 6, 7, 8) }";
+        for options in [NAIVE, ALLOCATED] {
+            let out = asm(source, options);
+            let main = body_of(&out, "main");
+            assert!(has(&main, "movq $7, 0(%rsp)"), "{main:#?}");
+            assert!(has(&main, "movq $8, 8(%rsp)"), "{main:#?}");
+            assert!(has(&main, "movq $6, %r9"), "{main:#?}");
+            assert!(out.contains("0(%rsp) outgoing arguments: 16 bytes"));
+        }
+        let f = body_of(&asm(source, NAIVE), "f");
+        assert!(has(&f, "movq 16(%rbp), %rax"), "{f:#?}");
+        assert!(has(&f, "movq 24(%rbp), %rax"), "{f:#?}");
     }
 
     #[test]
     fn struct_results_go_through_the_hidden_pointer() {
-        let out = asm(
-            "struct P { x: i64, y: i64 }\n\
-             fn f(a: i64) -> P { P { x: a, y: 2 } }\n\
-             fn main() -> i64 { f(1).y }",
-            false,
-        );
+        let source = "struct P { x: i64, y: i64 }\n\
+                      fn f(a: i64) -> P { P { x: a, y: 2 } }\n\
+                      fn main() -> i64 { f(1).y }";
+        let out = asm(source, NAIVE);
         let f = body_of(&out, "f");
         // a is v0 at -8 and the hidden pointer v1 at -16; both arrive one
         // register later than they would without the pointer.
-        assert!(f.contains(&"movq %rdi, -16(%rbp)".to_string()), "{f:#?}");
-        assert!(f.contains(&"movq %rsi, -8(%rbp)".to_string()), "{f:#?}");
+        assert!(has(&f, "movq %rdi, -16(%rbp)"), "{f:#?}");
+        assert!(has(&f, "movq %rsi, -8(%rbp)"), "{f:#?}");
         let main = body_of(&out, "main");
-        assert!(main.contains(&"movq $1, %rsi".to_string()), "{main:#?}");
+        assert!(has(&main, "movq $1, %rsi"), "{main:#?}");
     }
 
     #[test]
     fn panics_jump_to_shared_stubs() {
-        let out = asm("fn main() -> i64 { let a = 7; let b = 0; a / b }", false);
+        let out = asm(
+            "fn main() -> i64 { let a = 7; let b = 0; a / b }",
+            ALLOCATED,
+        );
         // Folded to a constant division by zero, which is kept as a panic.
         assert!(out.contains("jmp .L.panic.divide_by_zero"));
         assert!(out.contains(".L.panic.divide_by_zero:"));
@@ -633,11 +830,23 @@ mod tests {
 
     #[test]
     fn debug_checks_test_alignment_and_poison_the_frame() {
-        let out = asm("fn main() -> i64 { let a = 1; let b = 2; a + b }", true);
+        let options = Options {
+            debug_checks: true,
+            ..NAIVE
+        };
+        let out = asm("fn main() -> i64 { let a = 1; let b = 2; a + b }", options);
         let main = body_of(&out, "main");
-        assert!(main.contains(&"testq $15, %rsp".to_string()));
-        assert!(main.contains(&"jnz .L.panic.misaligned_stack".to_string()));
-        assert!(main.contains(&"movabsq $0xdeadbeefdeadbeef, %r11".to_string()));
+        assert!(has(&main, "testq $15, %rsp"));
+        assert!(has(&main, "jnz .L.panic.misaligned_stack"));
+        assert!(has(&main, "movabsq $0xdeadbeefdeadbeef, %r11"));
         assert!(out.contains(".L.panic.misaligned_stack:"));
+    }
+
+    #[test]
+    fn operands_in_registers_are_used_in_place() {
+        let body = body_of(&asm(FIB, ALLOCATED), "fib");
+        // t2 = n - 1 in %r10, passed straight to fib.
+        assert!(has(&body, "subq $1, %r10"), "{body:#?}");
+        assert!(has(&body, "movq %r10, %rdi"), "{body:#?}");
     }
 }

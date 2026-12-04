@@ -76,6 +76,10 @@ pub struct Options {
     /// code generation; see `fold.rs`.) 2: generate the bodies from TAC
     /// (see `generate_from_tac`); the other parts are as at 0.
     pub opt_level: u8,
+    /// At `-O2`: don't allocate registers, but keep every vreg in its own
+    /// frame slot, as the naive backend of phase 7a did (the hidden
+    /// `--no-regalloc` flag). The tests compare the two.
+    pub no_regalloc: bool,
 }
 
 /// Generates the assembly for a whole program.

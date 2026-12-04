@@ -151,6 +151,9 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--debug-checks" | "--check-stack-alignment" => codegen.debug_checks = true,
             "-O" | "-O1" => codegen.opt_level = 1,
             "-O2" => codegen.opt_level = 2,
+            // Hidden: for testing the register allocator against code
+            // without it.
+            "--no-regalloc" => codegen.no_regalloc = true,
             "-O0" => codegen.opt_level = 0,
             "-o" => match args.next() {
                 Some(value) => output = Some(PathBuf::from(value)),

@@ -284,6 +284,22 @@ impl Allocation {
     pub fn location(&self, vreg: VReg) -> Location {
         self.locations[vreg.0 as usize].expect("only vregs that appear are asked for")
     }
+
+    /// The `-O2 --no-regalloc` allocation: every vreg in its own frame
+    /// slot, numbered like the vregs, as in the naive backend.
+    pub fn naive(function: &Function) -> Allocation {
+        let mut locations = Vec::new();
+        for index in 0..function.vregs.len() {
+            locations.push(Some(Location::Spill(index)));
+        }
+        Allocation {
+            locations,
+            intervals: Vec::new(),
+            linear: None,
+            spill_slots: function.vregs.len(),
+            callee_saved_used: Vec::new(),
+        }
+    }
 }
 
 /// Allocates registers from `pool` for every vreg of `function`.
