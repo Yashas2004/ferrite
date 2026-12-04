@@ -1147,6 +1147,17 @@ impl<'a> Codegen<'a> {
             return Ok(());
         }
 
+        // At -O1, a right operand that is a small literal or a scalar local
+        // is used in place, as an immediate or a memory operand, instead
+        // of being pushed and popped through %rdi. Reading the local after
+        // evaluating the left side is still the right order: in
+        // `{ x = 5; 1 } + x`, the right side sees x = 5.
+        if let Some(operand) = self.simple_operand(rhs) {
+            self.expr(lhs)?;
+            self.binary_with_operand(op, rhs, operand);
+            return Ok(());
+        }
+
         // Left operand in %rax, right operand in %rdi.
         self.expr(lhs)?;
         self.push_rax();
@@ -1175,9 +1186,70 @@ impl<'a> Codegen<'a> {
 
     /// %rax = (%rax <cond> %rdi) as 0 or 1, with signed comparisons.
     fn compare(&mut self, cond: Cond) {
-        self.emit(Inst::Cmp(reg(Reg::Rdi), reg(Reg::Rax)));
+        self.compare_with(cond, reg(Reg::Rdi));
+    }
+
+    /// %rax = (%rax <cond> operand) as 0 or 1, with signed comparisons.
+    fn compare_with(&mut self, cond: Cond, operand: Operand) {
+        self.emit(Inst::Cmp(operand, reg(Reg::Rax)));
         self.emit(Inst::Setcc(cond, Reg::Al));
         self.emit(Inst::Movzb(Reg::Al, Reg::Rax));
+    }
+
+    /// At -O1, an operand that can be used directly in an instruction
+    /// instead of being evaluated into a register: an immediate for a
+    /// literal that fits in 32 bits, or the slot of a scalar local.
+    /// Evaluating either has no effects, so it can happen at any time.
+    fn simple_operand(&self, expr: &Expr) -> Option<Operand> {
+        if self.options.opt_level == 0 {
+            return None;
+        }
+        match expr.kind {
+            ExprKind::IntLit(value) if fits_in_32_bits(value) => Some(imm(value)),
+            ExprKind::BoolLit(value) => Some(imm(if value { 1 } else { 0 })),
+            ExprKind::Local(id) if expr.ty == Ty::I64 || expr.ty == Ty::Bool => Some(self.slot(id)),
+            _ => None,
+        }
+    }
+
+    /// `%rax = %rax op operand`, where `operand` is `rhs` as returned by
+    /// `simple_operand`. Pushes nothing, so `depth` doesn't change.
+    fn binary_with_operand(&mut self, op: BinaryOp, rhs: &Expr, operand: Operand) {
+        let rax = reg(Reg::Rax);
+        match op {
+            BinaryOp::Add => self.emit(Inst::Add(operand, rax)),
+            BinaryOp::Sub => self.emit(Inst::Sub(operand, rax)),
+            BinaryOp::Mul => self.emit(Inst::Imul(operand, rax)),
+            BinaryOp::Div | BinaryOp::Rem => {
+                // `idiv` needs its divisor in a register or memory, not an
+                // immediate.
+                self.emit(Inst::Mov(operand, reg(Reg::Rdi)));
+                match rhs.kind {
+                    // A literal other than 0 and -1 can't make it panic,
+                    // so the checks can go.
+                    ExprKind::IntLit(divisor) if divisor != 0 && divisor != -1 => {
+                        self.emit_with(Inst::Cqo, "sign-extend %rax into %rdx:%rax");
+                        self.emit_with(
+                            Inst::Idiv(reg(Reg::Rdi)),
+                            format!("divisor {divisor}: can't panic"),
+                        );
+                        if op == BinaryOp::Rem {
+                            self.emit(Inst::Mov(reg(Reg::Rdx), reg(Reg::Rax)));
+                        }
+                    }
+                    _ => self.division(op),
+                }
+            }
+            BinaryOp::Eq => self.compare_with(Cond::E, operand),
+            BinaryOp::Ne => self.compare_with(Cond::Ne, operand),
+            BinaryOp::Lt => self.compare_with(Cond::L, operand),
+            BinaryOp::Le => self.compare_with(Cond::Le, operand),
+            BinaryOp::Gt => self.compare_with(Cond::G, operand),
+            BinaryOp::Ge => self.compare_with(Cond::Ge, operand),
+            BinaryOp::And | BinaryOp::Or => {
+                unreachable!("short-circuit operators are handled apart")
+            }
+        }
     }
 
     /// %rax = %rax / %rdi or %rax % %rdi, truncating toward zero like Rust.
@@ -1271,6 +1343,44 @@ mod tests {
         compile(source).expect("codegen should succeed")
     }
 
+    /// Code generation alone at -O1 (no folding, so literal operands stay).
+    fn asm_o1(source: &str) -> String {
+        let tokens = tokenize(source).unwrap();
+        let hir = check_program(&parse_program(&tokens).unwrap()).unwrap();
+        let options = Options {
+            opt_level: 1,
+            ..Options::default()
+        };
+        generate(&hir, source, options).unwrap()
+    }
+
+    /// The instructions of `_fe_<name>`, without comments, from its label
+    /// up to its `ret`.
+    fn body_of(out: &str, name: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut inside = false;
+        for line in out.lines() {
+            if line == format!("_fe_{name}:") {
+                inside = true;
+                continue;
+            }
+            if !inside {
+                continue;
+            }
+            let text = match line.find('#') {
+                Some(hash) => line[..hash].trim(),
+                None => line.trim(),
+            };
+            if !text.is_empty() {
+                lines.push(text.to_string());
+            }
+            if text == "ret" {
+                break;
+            }
+        }
+        lines
+    }
+
     #[test]
     fn functions_are_mangled() {
         let out = asm("fn start() {}\nfn main() { start() }");
@@ -1361,6 +1471,66 @@ mod tests {
         // Without the option, neither check is emitted.
         assert!(!asm(source).contains("0xdeadbeef"));
         assert!(!asm(source).contains("testq $15"));
+    }
+
+    #[test]
+    fn o1_uses_immediate_and_memory_operands() {
+        let source = "fn g(a: i64, b: i64) -> i64 { (a + 2) * 3 - b }\nfn main() {}";
+        let body = body_of(&asm_o1(source), "g");
+        let expected = [
+            "movq -8(%rbp), %rax",
+            "addq $2, %rax",
+            "imulq $3, %rax",
+            "subq -16(%rbp), %rax",
+        ];
+        for line in expected {
+            assert!(
+                body.contains(&line.to_string()),
+                "{line} missing in {body:#?}"
+            );
+        }
+        assert!(!body.contains(&"pushq %rax".to_string()));
+        // -O0 still pushes and pops.
+        assert!(body_of(&asm(source), "g").contains(&"pushq %rax".to_string()));
+    }
+
+    #[test]
+    fn o1_compares_against_operands() {
+        let source = "fn g(a: i64, b: i64) -> bool { a < b }\nfn main() {}";
+        let body = body_of(&asm_o1(source), "g");
+        assert!(
+            body.contains(&"cmpq -16(%rbp), %rax".to_string()),
+            "{body:#?}"
+        );
+        assert!(body.contains(&"setl %al".to_string()));
+    }
+
+    #[test]
+    fn o1_division_by_a_safe_literal_needs_no_checks() {
+        let out = asm_o1("fn main() -> i64 { let a = 7; a / 2 + a % 3 }");
+        assert!(out.contains("movq $2, %rdi\n"));
+        assert!(out.contains("movq $3, %rdi\n"));
+        assert!(!out.contains(".L.panic.divide_by_zero"));
+        // A divisor of -1 can overflow, and a local can be anything.
+        let out = asm_o1("fn main() -> i64 { let a = 7; a / -1 }");
+        assert!(out.contains(".L.panic.divide_overflow"));
+        let out = asm_o1("fn main() -> i64 { let a = 7; let b = 2; a % b }");
+        assert!(out.contains("movq -16(%rbp), %rdi\n"));
+        assert!(out.contains(".L.panic.remainder_by_zero"));
+    }
+
+    #[test]
+    fn o1_large_literals_are_not_immediates() {
+        // 2^31 doesn't fit in a sign-extended 32-bit immediate.
+        let body = body_of(
+            &asm_o1("fn g(a: i64) -> i64 { a + 2147483648 }\nfn main() {}"),
+            "g",
+        );
+        assert!(
+            body.contains(&"movabsq $2147483648, %rax".to_string()),
+            "{body:#?}"
+        );
+        assert!(body.contains(&"addq %rdi, %rax".to_string()));
     }
 
     #[test]
