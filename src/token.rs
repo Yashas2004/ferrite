@@ -4,6 +4,11 @@ use std::fmt;
 
 use crate::span::Span;
 
+/// The largest integer literal the lexer accepts: 2^63, one more than
+/// `i64::MAX`. It is only valid as the operand of a unary minus, where it
+/// spells `i64::MIN`; the parser rejects it everywhere else.
+pub const MAX_INT_LITERAL: u64 = 1 << 63;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     // Keywords
@@ -22,7 +27,11 @@ pub enum TokenKind {
 
     // Literals and names. The type names `i64` and `bool` are ordinary
     // identifiers here; the type checker gives them meaning.
-    Int(i64),
+    //
+    // Integer literals are unsigned: `-5` is `Minus` then `Int(5)`. The
+    // lexer accepts values up to `MAX_INT_LITERAL` (2^63) so that the parser
+    // can fold `-9223372036854775808` into `i64::MIN`.
+    Int(u64),
     Ident(String),
 
     // Arithmetic operators

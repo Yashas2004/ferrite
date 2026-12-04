@@ -7,7 +7,7 @@
 
 use crate::error::CompileError;
 use crate::span::Span;
-use crate::token::{Token, TokenKind};
+use crate::token::{MAX_INT_LITERAL, Token, TokenKind};
 
 /// Splits `source` into tokens. The returned list always ends with `Eof`.
 pub fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
@@ -191,17 +191,21 @@ impl<'a> Lexer<'a> {
         )
     }
 
-    /// Lexes a decimal integer literal into an `i64`.
+    /// Lexes a decimal integer literal.
+    ///
+    /// Values up to `MAX_INT_LITERAL` (2^63) are accepted. That is one more
+    /// than `i64::MAX`, so that `-9223372036854775808` can be written; the
+    /// parser decides whether a literal actually fits in an `i64`.
     fn lex_integer(&mut self) -> Result<Token, CompileError> {
         let start = self.pos;
-        let mut value: i64 = 0;
+        let mut value: u64 = 0;
         let mut overflowed = false;
 
         while let Some(byte) = self.peek() {
             if !byte.is_ascii_digit() {
                 break;
             }
-            let digit = (byte - b'0') as i64;
+            let digit = (byte - b'0') as u64;
             // Keep consuming digits after an overflow so the error span
             // covers the whole literal.
             if !overflowed {
@@ -211,6 +215,9 @@ impl<'a> Lexer<'a> {
                         None => overflowed = true,
                     },
                     None => overflowed = true,
+                }
+                if value > MAX_INT_LITERAL {
+                    overflowed = true;
                 }
             }
             self.pos += 1;
@@ -233,10 +240,7 @@ impl<'a> Lexer<'a> {
         let span = Span::new(start, self.pos);
         if overflowed {
             return Err(CompileError::new(
-                format!(
-                    "integer literal is too large for i64 (maximum is {})",
-                    i64::MAX
-                ),
+                "integer literal is too large for i64",
                 span,
             ));
         }
@@ -373,7 +377,7 @@ mod tests {
     fn integer_literals() {
         assert_eq!(
             kinds("0 7 42 007 9223372036854775807"),
-            vec![Int(0), Int(7), Int(42), Int(7), Int(i64::MAX), Eof]
+            vec![Int(0), Int(7), Int(42), Int(7), Int(i64::MAX as u64), Eof]
         );
     }
 
@@ -636,14 +640,29 @@ mod tests {
     }
 
     #[test]
-    fn error_on_integer_overflow() {
-        // i64::MAX + 1
-        let err = lex_error("let x = 9223372036854775808;");
-        assert!(
-            err.message
-                .starts_with("integer literal is too large for i64")
+    fn two_to_the_63_is_accepted_for_i64_min() {
+        // i64::MAX + 1 is only valid after a unary minus; the parser checks
+        // that, so the lexer lets it through.
+        assert_eq!(
+            kinds("-9223372036854775808"),
+            vec![Minus, Int(MAX_INT_LITERAL), Eof]
         );
+    }
+
+    #[test]
+    fn error_on_integer_overflow() {
+        // 2^63 + 1: too large even for i64::MIN.
+        let err = lex_error("let x = 9223372036854775809;");
+        assert_eq!(err.message, "integer literal is too large for i64");
         assert_eq!(err.span, Span::new(8, 27));
+    }
+
+    #[test]
+    fn error_on_integer_overflowing_u64() {
+        // u64::MAX + 1, which overflows the accumulator itself.
+        let err = lex_error("18446744073709551616");
+        assert_eq!(err.message, "integer literal is too large for i64");
+        assert_eq!(err.span, Span::new(0, 20));
     }
 
     #[test]
