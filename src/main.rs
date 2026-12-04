@@ -25,6 +25,9 @@ mod liveness;
 mod lower;
 mod parser;
 mod peephole;
+// Until the allocator uses them, the intervals are only read by tests.
+#[allow(dead_code)]
+mod regalloc;
 mod simplify;
 mod span;
 mod tac;
