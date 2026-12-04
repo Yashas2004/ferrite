@@ -527,3 +527,36 @@ fn canaries_catch_a_clobbered_callee_saved_register() {
         assert_eq!(String::from_utf8_lossy(&run.stderr), stderr_text, "{name}");
     }
 }
+
+#[test]
+fn help_lists_every_option() {
+    let output = ferrite(&["--help"]);
+    assert!(output.status.success());
+    let help = stdout(&output);
+    let options = [
+        "-o <path>",
+        "-S",
+        "--run",
+        "--tokens",
+        "--ast",
+        "--hir",
+        "--layout",
+        "--tac",
+        "--liveness",
+        "--regalloc",
+        "--cfg-dot",
+        "-O0",
+        "-O, -O1",
+        "-O2",
+        "--debug-checks",
+        "--check-stack-alignment",
+        "--no-regalloc",
+        "-h, --help",
+    ];
+    for option in options {
+        assert!(help.contains(option), "--help doesn't mention {option}");
+    }
+    for group in ["Compile:", "Inspect", "Optimize:", "Debug:"] {
+        assert!(help.contains(group), "--help has no {group} group");
+    }
+}

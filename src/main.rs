@@ -42,47 +42,56 @@ use crate::driver::TempDir;
 use crate::span::LineIndex;
 
 const USAGE: &str = "\
+ferrite: a compiler for a subset of Rust, to x86-64 Linux executables
+with no libc
+
 usage: ferrite <file.rs> [options]
 
-Output:
-  -S                  write assembly to <file>.s (or to -o's path)
+With no option, ferrite type-checks the file and reports whether it
+succeeded.
+
+Compile:
   -o <path>           compile to an executable at <path>
+  -S                  write assembly instead, to <file>.s or -o's path
   --run               compile to a temporary executable, run it, and exit
                       with its exit status
 
-Optimization:
-  -O, -O1             optimize: fold constants, use immediate and memory
-                      operands, fuse compares into branches, and clean up
-                      the instructions with a peephole pass
-  -O2                 fold constants, lower to three-address code, clean
-                      up its control-flow graph and fold again, remove
-                      dead code, allocate registers by linear scan, and
-                      lay blocks out for fall-through
+Inspect (each prints its phase's output and stops there):
+  --tokens            the token stream
+  --ast               the syntax tree
+  --hir               the type-checked tree
+  --layout            the memory layout of every struct
+  --tac               the three-address code, after the -O2 passes
+  --liveness          the three-address code with the vregs live into and
+                      out of each block and after each instruction
+  --regalloc          each function's live intervals, and the register or
+                      stack slot each vreg was given
+  --cfg-dot           each function's control-flow graph after the -O2
+                      passes, as Graphviz (render with `dot -Tsvg`)
+
+Optimize:
   -O0                 don't optimize (the default)
+  -O, -O1             fold constants on the typed tree; use immediate and
+                      memory operands; fuse compares into branches; clean
+                      up with a peephole pass
+  -O2                 fold constants; lower to three-address code; clean up
+                      its control-flow graph and fold again; remove dead
+                      code and coalesce copies; allocate registers by
+                      linear scan; lay blocks out for fall-through
 
-Inspection (each stops after its own phase):
-  --tokens            print the token stream
-  --ast               print the syntax tree
-  --hir               print the type-checked tree
-  --layout            print the memory layout of every struct
-  --tac               print the three-address code, after the -O2 passes
-  --liveness          print the three-address code with the vregs live
-                      into and out of each block, and after each
-                      instruction
-  --regalloc          print each function's live intervals and where the
-                      register allocator put each vreg
-  --cfg-dot           print each function's control-flow graph, after the
-                      -O2 passes, as a Graphviz digraph (render it with
-                      `dot -Tsvg`)
+Debug:
+  --debug-checks      check at run time that %rsp is aligned on every
+                      call, fill each frame with garbage before it
+                      returns, and panic if a callee-saved register is
+                      clobbered (alias: --check-stack-alignment)
+  --no-regalloc       at -O2, keep every vreg in the frame instead of
+                      allocating registers, to test the allocator against
+  -h, --help          print this message
 
-Debugging:
-  --debug-checks      make every function panic if %rsp is misaligned on
-                      entry, and fill its frame with garbage before it
-                      returns; make the program panic if main changes a
-                      callee-saved register (--check-stack-alignment is
-                      an alias)
-
-With no option, ferrite type-checks the file and reports whether it succeeded.";
+Examples:
+  ferrite examples/collatz.rs --run -O2
+  ferrite examples/fib.rs -S -O2 -o fib.s
+  ferrite examples/fib.rs --regalloc";
 
 /// What to do after type checking.
 #[derive(PartialEq, Eq)]
@@ -153,8 +162,6 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--debug-checks" | "--check-stack-alignment" => codegen.debug_checks = true,
             "-O" | "-O1" => codegen.opt_level = 1,
             "-O2" => codegen.opt_level = 2,
-            // Hidden: for testing the register allocator against code
-            // without it.
             "--no-regalloc" => codegen.no_regalloc = true,
             "-O0" => codegen.opt_level = 0,
             "-o" => match args.next() {
@@ -210,7 +217,9 @@ fn parse_args() -> Result<Args, ExitCode> {
 }
 
 fn usage_error(message: &str) -> ExitCode {
-    eprintln!("error: {message}\n\n{USAGE}");
+    eprintln!(
+        "error: {message}\n\nusage: ferrite <file.rs> [options]\nrun `ferrite --help` for the options"
+    );
     ExitCode::from(2)
 }
 
