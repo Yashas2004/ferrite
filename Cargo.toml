@@ -7,3 +7,16 @@ edition = "2024"
 autoexamples = false
 
 [dependencies]
+
+# Lints that push against the code's deliberate style: explicit `if`s,
+# `match`es and indexed loops that say what they do one step at a time.
+[lints.clippy]
+# `if a { if b { .. } }` often reads better than `if a && b`, especially
+# with `if let`, and keeps a comment on each condition.
+collapsible_if = "allow"
+# A `match` that returns `true` for some variants lists them where a
+# reader expects them; `matches!` hides the default.
+match_like_matches_macro = "allow"
+# Indexed loops over several parallel arrays, or over a range that is not
+# the whole array, are clearer with the index than with zips and skips.
+needless_range_loop = "allow"

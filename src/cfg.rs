@@ -83,9 +83,11 @@ pub fn reverse_postorder(function: &Function) -> Vec<BlockId> {
 /// `remove_unreachable` (which also lays the blocks out in reverse
 /// postorder). `check` runs after every pass, with the pass's name.
 pub fn cleanup(function: &mut Function, check: &mut dyn FnMut(&Function, &str)) {
+    // A pass rewrites the function and says whether it changed anything.
+    type Pass = fn(&mut Function) -> bool;
     loop {
         let mut changed = false;
-        let passes: [(&str, fn(&mut Function) -> bool); 4] = [
+        let passes: [(&str, Pass); 4] = [
             ("simplify_branches", simplify_branches),
             ("thread_jumps", thread_jumps),
             ("merge_blocks", merge_blocks),

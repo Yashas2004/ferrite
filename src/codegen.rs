@@ -1710,7 +1710,7 @@ const POISON: u64 = 0xDEAD_BEEF_DEAD_BEEF;
 const PANIC_PREFIX: &str = "thread 'main' panicked: ";
 
 fn round_up_to_16(bytes: usize) -> usize {
-    (bytes + 15) / 16 * 16
+    bytes.next_multiple_of(16)
 }
 
 /// Escapes text for an `.ascii` directive.

@@ -700,7 +700,7 @@ fn fits_in_32_bits(value: i64) -> bool {
 }
 
 fn round_up_to_16(bytes: usize) -> usize {
-    (bytes + 15) / 16 * 16
+    bytes.next_multiple_of(16)
 }
 
 #[cfg(test)]
