@@ -33,12 +33,16 @@
 //!              values pushed while evaluating expressions
 //! ```
 //!
+//! Instructions are built as `asm::Inst`s, one `Vec` per function, and
+//! printed by `asm::emit` at the end, so later passes can rewrite them.
+//!
 //! Symbols: a ferrite function `f` becomes `_fe_f`. Runtime routines
 //! contain a `.`, which no identifier can, so they never clash with user
 //! functions: `_fe.panic`. The program's entry point is `_start`.
 
 use std::collections::HashMap;
 
+use crate::asm::{self, Cond, Gap, Inst, Line, Operand, Reg};
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::error::CompileError;
 use crate::hir::StmtKind;
@@ -73,7 +77,8 @@ pub fn generate(program: &Program, source: &str, options: Options) -> Result<Str
         layouts: Layouts::compute(program),
         index: LineIndex::new(source),
         options,
-        out: String::new(),
+        out: Vec::new(),
+        lines: Vec::new(),
         next_label: 0,
         depth: 0,
         frame: Frame::default(),
@@ -83,7 +88,7 @@ pub fn generate(program: &Program, source: &str, options: Options) -> Result<Str
         used_panics: Vec::new(),
     };
     codegen.program()?;
-    Ok(codegen.out)
+    Ok(asm::emit(&codegen.out))
 }
 
 /// A runtime panic the program may raise. Each one used gets a message in
@@ -290,7 +295,11 @@ struct Codegen<'a> {
     layouts: Layouts,
     index: LineIndex<'a>,
     options: Options,
-    out: String,
+    /// The finished output: the runtime, then each function as it is
+    /// completed.
+    out: Vec<Line>,
+    /// Lines of the function (or runtime routine) being generated.
+    lines: Vec<Line>,
     /// Counter that makes every generated label unique.
     next_label: usize,
 
@@ -310,19 +319,51 @@ struct Codegen<'a> {
     used_panics: Vec<Panic>,
 }
 
+/// `%reg` as an operand.
+fn reg(reg: Reg) -> Operand {
+    Operand::Reg(reg)
+}
+
+/// `$value` as an operand.
+fn imm(value: i64) -> Operand {
+    Operand::Imm(value)
+}
+
+/// `offset(%rbp)`: a slot in the frame.
+fn rbp(offset: i64) -> Operand {
+    Operand::mem(Reg::Rbp, offset)
+}
+
 impl<'a> Codegen<'a> {
     // ---- Output helpers -----------------------------------------------
 
-    /// Emits one indented instruction.
-    fn emit(&mut self, instruction: &str) {
-        self.out.push_str("    ");
-        self.out.push_str(instruction);
-        self.out.push('\n');
+    /// Emits one instruction.
+    fn emit(&mut self, inst: Inst) {
+        self.lines.push(Line::new(inst));
+    }
+
+    /// Emits one instruction with a comment after it, in the comment
+    /// column.
+    fn emit_with(&mut self, inst: Inst, comment: impl Into<String>) {
+        self.lines.push(Line {
+            inst,
+            comment: Some((comment.into(), Gap::Column)),
+        });
+    }
+
+    /// Emits a comment on a line of its own.
+    fn emit_comment(&mut self, text: impl Into<String>) {
+        self.emit(Inst::Comment(text.into()));
     }
 
     fn emit_label(&mut self, label: &str) {
-        self.out.push_str(label);
-        self.out.push_str(":\n");
+        self.emit(Inst::Label(label.to_string()));
+    }
+
+    /// Moves the lines generated so far to the finished output.
+    fn finish_lines(&mut self) {
+        let lines = std::mem::take(&mut self.lines);
+        self.out.extend(lines);
     }
 
     /// Emits `# line:col: <source line>` for the start of `span`, so the
@@ -330,8 +371,7 @@ impl<'a> Codegen<'a> {
     fn emit_source_comment(&mut self, span: Span) {
         let (line, column) = self.index.line_col(span.start);
         let text = self.index.line_text(line).trim();
-        self.out
-            .push_str(&format!("    # {line}:{column}: {text}\n"));
+        self.emit_comment(format!("{line}:{column}: {text}"));
     }
 
     /// A fresh label such as `.L.and_end.12`.
@@ -349,18 +389,18 @@ impl<'a> Codegen<'a> {
     }
 
     fn push_rax(&mut self) {
-        self.emit("pushq %rax");
+        self.emit(Inst::Push(reg(Reg::Rax)));
         self.depth += 1;
     }
 
-    fn pop(&mut self, register: &str) {
-        self.emit(&format!("popq {register}"));
+    fn pop(&mut self, register: Reg) {
+        self.emit(Inst::Pop(reg(register)));
         self.depth -= 1;
     }
 
     /// The frame slot of a local, as an operand: `-24(%rbp)`.
-    fn slot(&self, id: LocalId) -> String {
-        format!("{}(%rbp)", self.frame.locals[id.0])
+    fn slot(&self, id: LocalId) -> Operand {
+        rbp(self.frame.locals[id.0])
     }
 
     /// Does a value of this type take no space? True for `()` and `!`, and
@@ -398,12 +438,13 @@ impl<'a> Codegen<'a> {
         builder.frame
     }
 
-    /// Jumps to the stub of `panic`, recording that it is used.
-    fn emit_panic_jump(&mut self, condition_jump: &str, panic: Panic) {
+    /// Jumps to the stub of `panic` if `cond` holds, recording that the
+    /// panic is used.
+    fn emit_panic_jump(&mut self, cond: Cond, panic: Panic) {
         if !self.used_panics.contains(&panic) {
             self.used_panics.push(panic);
         }
-        self.emit(&format!("{condition_jump} .L.panic.{}", panic.name()));
+        self.emit(Inst::Jcc(cond, format!(".L.panic.{}", panic.name())));
     }
 
     fn ty_name(&self, ty: Ty) -> String {
@@ -413,9 +454,11 @@ impl<'a> Codegen<'a> {
     // ---- Program ------------------------------------------------------
 
     fn program(&mut self) -> Result<(), CompileError> {
-        self.out.push_str("# Generated by ferrite.\n");
-        self.out.push_str("    .text\n\n");
+        self.emit(Inst::Heading("Generated by ferrite.".to_string()));
+        self.emit(Inst::Directive(".text".to_string()));
+        self.emit(Inst::Blank);
         self.runtime();
+        self.finish_lines();
 
         let program = self.program;
         for (index, def) in program.fns.iter().enumerate() {
@@ -425,8 +468,11 @@ impl<'a> Codegen<'a> {
         self.panic_stubs();
         self.rodata();
         // Mark the stack as non-executable; without this, ld warns.
-        self.out
-            .push_str("\n    .section .note.GNU-stack,\"\",@progbits\n");
+        self.emit(Inst::Blank);
+        self.emit(Inst::Directive(
+            ".section .note.GNU-stack,\"\",@progbits".to_string(),
+        ));
+        self.finish_lines();
         Ok(())
     }
 
@@ -435,73 +481,101 @@ impl<'a> Codegen<'a> {
         let main = &self.program.fns[self.program.main.0];
         let main_returns_unit = main.ret_ty != Ty::I64;
 
-        self.out
-            .push_str("# Entry point: call main, then exit with its result as the status.\n");
-        self.out.push_str("    .globl _start\n");
+        self.emit(Inst::Heading(
+            "Entry point: call main, then exit with its result as the status.".to_string(),
+        ));
+        self.emit(Inst::Directive(".globl _start".to_string()));
         self.emit_label("_start");
-        self.emit("xorq %rbp, %rbp            # mark the outermost frame");
-        self.emit("andq $-16, %rsp            # align the stack for the call");
-        self.emit("call _fe_main");
+        self.emit_with(
+            Inst::Xor(reg(Reg::Rbp), reg(Reg::Rbp)),
+            "mark the outermost frame",
+        );
+        self.emit_with(
+            Inst::And(imm(-16), reg(Reg::Rsp)),
+            "align the stack for the call",
+        );
+        self.emit(Inst::Call("_fe_main".to_string()));
         if main_returns_unit {
-            self.emit("xorq %rdi, %rdi            # main returns (): exit status 0");
+            self.emit_with(
+                Inst::Xor(reg(Reg::Rdi), reg(Reg::Rdi)),
+                "main returns (): exit status 0",
+            );
         } else {
-            self.emit("movq %rax, %rdi");
-            self.emit("andq $0xff, %rdi           # exit statuses are 0..=255");
+            self.emit(Inst::Mov(reg(Reg::Rax), reg(Reg::Rdi)));
+            self.emit_with(
+                Inst::And(Operand::Hex(0xff), reg(Reg::Rdi)),
+                "exit statuses are 0..=255",
+            );
         }
-        self.emit("movq $60, %rax             # syscall: exit");
-        self.emit("syscall");
-        self.out.push('\n');
+        self.emit_with(Inst::Mov(imm(60), reg(Reg::Rax)), "syscall: exit");
+        self.emit(Inst::Syscall);
+        self.emit(Inst::Blank);
 
-        self.out
-            .push_str("# _fe.panic(message: %rdi, length: %rsi): print\n");
-        self.out.push_str("#   thread 'main' panicked: <message>\n");
-        self.out
-            .push_str("# to stderr and exit with status 101. Never returns.\n");
+        self.emit(Inst::Heading(
+            "_fe.panic(message: %rdi, length: %rsi): print".to_string(),
+        ));
+        self.emit(Inst::Heading(
+            "  thread 'main' panicked: <message>".to_string(),
+        ));
+        self.emit(Inst::Heading(
+            "to stderr and exit with status 101. Never returns.".to_string(),
+        ));
         self.emit_label("_fe.panic");
-        self.emit("movq %rdi, %r12");
-        self.emit("movq %rsi, %r13");
-        self.emit_write_stderr("leaq .L.panic_prefix(%rip), %rsi", PANIC_PREFIX.len());
-        self.emit("movq $1, %rax              # syscall: write(2, message, length)");
-        self.emit("movq $2, %rdi");
-        self.emit("movq %r12, %rsi");
-        self.emit("movq %r13, %rdx");
-        self.emit("syscall");
-        self.emit_write_stderr("leaq .L.newline(%rip), %rsi", 1);
-        self.emit("movq $60, %rax             # syscall: exit(101)");
-        self.emit("movq $101, %rdi");
-        self.emit("syscall");
-        self.out.push('\n');
+        self.emit(Inst::Mov(reg(Reg::Rdi), reg(Reg::R12)));
+        self.emit(Inst::Mov(reg(Reg::Rsi), reg(Reg::R13)));
+        self.emit_write_stderr(".L.panic_prefix", PANIC_PREFIX.len());
+        self.emit_with(
+            Inst::Mov(imm(1), reg(Reg::Rax)),
+            "syscall: write(2, message, length)",
+        );
+        self.emit(Inst::Mov(imm(2), reg(Reg::Rdi)));
+        self.emit(Inst::Mov(reg(Reg::R12), reg(Reg::Rsi)));
+        self.emit(Inst::Mov(reg(Reg::R13), reg(Reg::Rdx)));
+        self.emit(Inst::Syscall);
+        self.emit_write_stderr(".L.newline", 1);
+        self.emit_with(Inst::Mov(imm(60), reg(Reg::Rax)), "syscall: exit(101)");
+        self.emit(Inst::Mov(imm(101), reg(Reg::Rdi)));
+        self.emit(Inst::Syscall);
+        self.emit(Inst::Blank);
     }
 
-    /// write(2, <buffer loaded by load_buffer>, length)
-    fn emit_write_stderr(&mut self, load_buffer: &str, length: usize) {
-        self.emit("movq $1, %rax              # syscall: write");
-        self.emit("movq $2, %rdi              # fd 2: stderr");
-        self.emit(load_buffer);
-        self.emit(&format!("movq ${length}, %rdx"));
-        self.emit("syscall");
+    /// write(2, buffer, length)
+    fn emit_write_stderr(&mut self, buffer: &str, length: usize) {
+        self.emit_with(Inst::Mov(imm(1), reg(Reg::Rax)), "syscall: write");
+        self.emit_with(Inst::Mov(imm(2), reg(Reg::Rdi)), "fd 2: stderr");
+        self.emit(Inst::Lea(Operand::RipLabel(buffer.to_string()), Reg::Rsi));
+        self.emit(Inst::Mov(imm(length as i64), reg(Reg::Rdx)));
+        self.emit(Inst::Syscall);
     }
 
     fn panic_stubs(&mut self) {
         let panics = self.used_panics.clone();
         for panic in panics {
             self.emit_label(&format!(".L.panic.{}", panic.name()));
-            self.emit(&format!("leaq .L.msg.{}(%rip), %rdi", panic.name()));
-            self.emit(&format!("movq ${}, %rsi", panic.message().len()));
-            self.emit("call _fe.panic");
+            let message = Operand::RipLabel(format!(".L.msg.{}", panic.name()));
+            self.emit(Inst::Lea(message, Reg::Rdi));
+            self.emit(Inst::Mov(imm(panic.message().len() as i64), reg(Reg::Rsi)));
+            self.emit(Inst::Call("_fe.panic".to_string()));
         }
     }
 
     fn rodata(&mut self) {
-        self.out.push_str("\n    .section .rodata\n");
+        self.emit(Inst::Blank);
+        self.emit(Inst::Directive(".section .rodata".to_string()));
         self.emit_label(".L.panic_prefix");
-        self.emit(&format!(".ascii \"{}\"", escape(PANIC_PREFIX)));
+        self.emit(Inst::Directive(format!(
+            ".ascii \"{}\"",
+            escape(PANIC_PREFIX)
+        )));
         self.emit_label(".L.newline");
-        self.emit(".ascii \"\\n\"");
+        self.emit(Inst::Directive(".ascii \"\\n\"".to_string()));
         let panics = self.used_panics.clone();
         for panic in panics {
             self.emit_label(&format!(".L.msg.{}", panic.name()));
-            self.emit(&format!(".ascii \"{}\"", escape(panic.message())));
+            self.emit(Inst::Directive(format!(
+                ".ascii \"{}\"",
+                escape(panic.message())
+            )));
         }
     }
 
@@ -514,39 +588,41 @@ impl<'a> Codegen<'a> {
         self.loops.clear();
         self.return_label = format!(".L.return.{}", def.name);
 
-        self.out.push_str(&format!("# {}\n", self.signature(def)));
-        self.out.push_str(&format!("    .globl _fe_{}\n", def.name));
+        self.emit(Inst::Heading(self.signature(def)));
+        self.emit(Inst::Directive(format!(".globl _fe_{}", def.name)));
         self.emit_label(&format!("_fe_{}", def.name));
 
         // Prologue. After `push %rbp`, %rsp is 16-byte aligned (the caller
         // aligned it before `call`, which pushed 8 bytes, and so did we),
         // and the frame size is a multiple of 16.
         let frame_size = self.frame.size;
-        self.emit(&format!("# frame: {frame_size} bytes"));
+        self.emit_comment(format!("frame: {frame_size} bytes"));
         let description = self.frame.description.clone();
         for (offset, size, what) in description {
             if size == 0 {
-                self.emit(&format!("#   -     {what} (no space)"));
+                self.emit_comment(format!("  -     {what} (no space)"));
             } else {
-                self.emit(&format!("#   {offset:<5} {what}"));
+                self.emit_comment(format!("  {offset:<5} {what}"));
             }
         }
-        self.emit("pushq %rbp");
-        self.emit("movq %rsp, %rbp");
+        self.emit(Inst::Push(reg(Reg::Rbp)));
+        self.emit(Inst::Mov(reg(Reg::Rsp), reg(Reg::Rbp)));
         if frame_size > 0 {
-            self.emit(&format!("subq ${frame_size}, %rsp"));
+            self.emit(Inst::Sub(imm(frame_size as i64), reg(Reg::Rsp)));
         }
         if self.options.debug_checks {
-            self.emit("testq $15, %rsp");
-            self.emit_panic_jump("jnz", Panic::MisalignedStack);
+            self.emit(Inst::Test(imm(15), reg(Reg::Rsp)));
+            self.emit_panic_jump(Cond::Nz, Panic::MisalignedStack);
         }
 
         // A function returning a struct receives a hidden first argument
         // in %rdi: the address to write its result to. Save it, since %rdi
         // is overwritten by the first call the body makes.
         let hidden = if let Some(offset) = self.frame.return_pointer {
-            let save = format!("movq %rdi, {offset}(%rbp)");
-            self.emit(&format!("{save:<27}# hidden return pointer"));
+            self.emit_with(
+                Inst::Mov(reg(Reg::Rdi), rbp(offset)),
+                "hidden return pointer",
+            );
             1
         } else {
             0
@@ -570,23 +646,29 @@ impl<'a> Codegen<'a> {
             let index = param_index + hidden;
             let slot_offset = self.frame.locals[param.0];
             let incoming = if index < ARG_REGISTERS.len() {
-                ARG_REGISTERS[index].to_string()
+                reg(ARG_REGISTERS[index])
             } else {
-                format!("{}(%rbp)", 16 + 8 * (index - ARG_REGISTERS.len()))
+                rbp(16 + 8 * (index - ARG_REGISTERS.len()) as i64)
             };
             if let Ty::Struct(_) = local.ty {
-                let load = format!("movq {incoming}, %rax");
-                self.emit(&format!("{load:<27}# address of parameter {}", local.name));
+                self.emit_with(
+                    Inst::Mov(incoming, reg(Reg::Rax)),
+                    format!("address of parameter {}", local.name),
+                );
                 let size = self.layouts.size_of(local.ty);
                 let what = format!("parameter {}", local.name);
-                self.copy(size, "%rax", 0, "%rbp", slot_offset, &what);
+                self.copy(size, Reg::Rax, 0, Reg::Rbp, slot_offset, &what);
             } else if index < ARG_REGISTERS.len() {
-                let store = format!("movq {incoming}, {slot_offset}(%rbp)");
-                self.emit(&format!("{store:<27}# parameter {}", local.name));
+                self.emit_with(
+                    Inst::Mov(incoming, rbp(slot_offset)),
+                    format!("parameter {}", local.name),
+                );
             } else {
-                let load = format!("movq {incoming}, %rax");
-                self.emit(&format!("{load:<27}# parameter {}", local.name));
-                self.emit(&format!("movq %rax, {slot_offset}(%rbp)"));
+                self.emit_with(
+                    Inst::Mov(incoming, reg(Reg::Rax)),
+                    format!("parameter {}", local.name),
+                );
+                self.emit(Inst::Mov(reg(Reg::Rax), rbp(slot_offset)));
             }
         }
 
@@ -604,19 +686,22 @@ impl<'a> Codegen<'a> {
             // and every `return` arrive here, so both copy. The source is in
             // this frame (a local or temp) and the destination is the
             // caller's temp, so they never overlap.
-            let load = format!("movq {pointer}(%rbp), %rdx");
-            self.emit(&format!("{load:<27}# hidden return pointer"));
+            self.emit_with(
+                Inst::Mov(rbp(pointer), reg(Reg::Rdx)),
+                "hidden return pointer",
+            );
             let size = self.layouts.size_of(def.ret_ty);
-            self.copy(size, "%rax", 0, "%rdx", 0, "the caller's result temp");
-            self.emit("movq %rdx, %rax");
+            self.copy(size, Reg::Rax, 0, Reg::Rdx, 0, "the caller's result temp");
+            self.emit(Inst::Mov(reg(Reg::Rdx), reg(Reg::Rax)));
         }
         if self.options.debug_checks {
             self.poison_frame();
         }
-        self.emit("movq %rbp, %rsp");
-        self.emit("popq %rbp");
-        self.emit("ret");
-        self.out.push('\n');
+        self.emit(Inst::Mov(reg(Reg::Rbp), reg(Reg::Rsp)));
+        self.emit(Inst::Pop(reg(Reg::Rbp)));
+        self.emit(Inst::Ret);
+        self.emit(Inst::Blank);
+        self.finish_lines();
         Ok(())
     }
 
@@ -628,11 +713,11 @@ impl<'a> Codegen<'a> {
         if size == 0 {
             return;
         }
-        self.emit(&format!("# poison the frame: {size} bytes"));
-        self.emit(&format!("movabsq ${POISON}, %r11"));
+        self.emit_comment(format!("poison the frame: {size} bytes"));
+        self.emit(Inst::Movabs(Operand::Hex(POISON), Reg::R11));
         let mut offset = 8;
         while offset <= size {
-            self.emit(&format!("movq %r11, -{offset}(%rbp)"));
+            self.emit(Inst::Mov(reg(Reg::R11), rbp(-(offset as i64))));
             offset += 8;
         }
     }
@@ -674,7 +759,7 @@ impl<'a> Codegen<'a> {
                 let name = self.locals_name(*local);
                 // A struct is copied into the new local's slot, so later
                 // changes to the source don't affect it (and vice versa).
-                self.store_rax(init.ty, "%rbp", offset, &name);
+                self.store_rax(init.ty, Reg::Rbp, offset, &name);
             }
             StmtKind::Expr { expr, .. } => self.expr(expr)?,
         }
@@ -688,15 +773,15 @@ impl<'a> Codegen<'a> {
             ExprKind::IntLit(value) => self.load_immediate(*value),
             ExprKind::BoolLit(value) => {
                 let bit = if *value { 1 } else { 0 };
-                self.emit(&format!("movq ${bit}, %rax"));
+                self.emit(Inst::Mov(imm(bit), reg(Reg::Rax)));
             }
             ExprKind::UnitLit => {}
             ExprKind::Local(id) => {
                 let slot = self.slot(*id);
                 if let Ty::Struct(_) = expr.ty {
-                    self.emit(&format!("leaq {slot}, %rax"));
+                    self.emit(Inst::Lea(slot, Reg::Rax));
                 } else if !self.is_zero_sized(expr.ty) {
-                    self.emit(&format!("movq {slot}, %rax"));
+                    self.emit(Inst::Mov(slot, reg(Reg::Rax)));
                 }
             }
             ExprKind::Return(value) => {
@@ -704,16 +789,16 @@ impl<'a> Codegen<'a> {
                     self.expr(value)?;
                 }
                 let return_label = self.return_label.clone();
-                self.emit(&format!("jmp {return_label}"));
+                self.emit(Inst::Jmp(return_label));
             }
             ExprKind::Block(block) => self.block(block)?,
             ExprKind::Unary { op, expr: operand } => {
                 self.expr(operand)?;
                 match op {
                     // Two's complement negation wraps: -i64::MIN == i64::MIN.
-                    UnaryOp::Neg => self.emit("negq %rax"),
+                    UnaryOp::Neg => self.emit(Inst::Neg(reg(Reg::Rax))),
                     // Bools are 0 or 1.
-                    UnaryOp::Not => self.emit("xorq $1, %rax"),
+                    UnaryOp::Not => self.emit(Inst::Xor(imm(1), reg(Reg::Rax))),
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs)?,
@@ -730,10 +815,10 @@ impl<'a> Codegen<'a> {
                 let end = format!(".L.while_end.{id}");
                 self.emit_label(&start);
                 self.expr(cond)?;
-                self.emit("testq %rax, %rax");
-                self.emit(&format!("je {end}"));
+                self.emit(Inst::Test(reg(Reg::Rax), reg(Reg::Rax)));
+                self.emit(Inst::Jcc(Cond::E, end.clone()));
                 self.loop_body(body, &end)?;
-                self.emit(&format!("jmp {start}"));
+                self.emit(Inst::Jmp(start));
                 self.emit_label(&end);
             }
             ExprKind::Loop { body } => {
@@ -742,7 +827,7 @@ impl<'a> Codegen<'a> {
                 let end = format!(".L.loop_end.{id}");
                 self.emit_label(&start);
                 self.loop_body(body, &end)?;
-                self.emit(&format!("jmp {start}"));
+                self.emit(Inst::Jmp(start));
                 // Only reachable through a `break`.
                 self.emit_label(&end);
             }
@@ -757,9 +842,9 @@ impl<'a> Codegen<'a> {
                 // `break` is unreachable, so `depth` stays as it is.
                 let extra = self.depth - target.depth;
                 if extra > 0 {
-                    self.emit(&format!("addq ${}, %rsp", 8 * extra));
+                    self.emit(Inst::Add(imm(8 * extra as i64), reg(Reg::Rsp)));
                 }
-                self.emit(&format!("jmp {end}"));
+                self.emit(Inst::Jmp(end));
             }
             ExprKind::Field { base, index } => {
                 // The base leaves the struct's address in %rax.
@@ -767,18 +852,17 @@ impl<'a> Codegen<'a> {
                 let Ty::Struct(id) = base.ty else {
                     unreachable!("typeck allows field access only on structs");
                 };
-                let offset = self.layouts.of(id).offsets[*index];
+                let offset = self.layouts.of(id).offsets[*index] as i64;
                 let name = &self.program.structs[id.0].fields[*index].name;
-                let access = if let Ty::Struct(_) = expr.ty {
+                let comment = format!(".{name}");
+                if let Ty::Struct(_) = expr.ty {
                     // A struct field: its address.
-                    format!("leaq {offset}(%rax), %rax")
-                } else if self.is_zero_sized(expr.ty) {
-                    String::new()
-                } else {
-                    format!("movq {offset}(%rax), %rax")
-                };
-                if !access.is_empty() {
-                    self.emit(&format!("{access:<27}# .{name}"));
+                    self.emit_with(Inst::Lea(Operand::mem(Reg::Rax, offset), Reg::Rax), comment);
+                } else if !self.is_zero_sized(expr.ty) {
+                    self.emit_with(
+                        Inst::Mov(Operand::mem(Reg::Rax, offset), reg(Reg::Rax)),
+                        comment,
+                    );
                 }
             }
             ExprKind::StructLit {
@@ -796,11 +880,13 @@ impl<'a> Codegen<'a> {
                     self.expr(value)?;
                     let name = &self.program.structs[id.0].fields[index].name;
                     let what = format!(".{name}");
-                    self.store_rax(value.ty, "%rbp", temp + offsets[index] as i64, &what);
+                    self.store_rax(value.ty, Reg::Rbp, temp + offsets[index] as i64, &what);
                 }
                 let name = &self.program.structs[id.0].name;
-                let lea = format!("leaq {temp}(%rbp), %rax");
-                self.emit(&format!("{lea:<27}# the {name} literal"));
+                self.emit_with(
+                    Inst::Lea(rbp(temp), Reg::Rax),
+                    format!("the {name} literal"),
+                );
             }
         }
         Ok(())
@@ -830,7 +916,7 @@ impl<'a> Codegen<'a> {
     fn assign(&mut self, target: &Expr, value: &Expr) -> Result<(), CompileError> {
         self.expr(value)?;
         let (offset, text) = self.place(target);
-        self.store_rax(value.ty, "%rbp", offset, &text);
+        self.store_rax(value.ty, Reg::Rbp, offset, &text);
         Ok(())
     }
 
@@ -859,13 +945,12 @@ impl<'a> Codegen<'a> {
     /// Stores the value in %rax, of type `ty`, at `offset(base)`. For a
     /// struct, %rax holds its address and the bytes are copied. Zero-sized
     /// values store nothing. `what` names the destination in a comment.
-    fn store_rax(&mut self, ty: Ty, base: &str, offset: i64, what: &str) {
+    fn store_rax(&mut self, ty: Ty, base: Reg, offset: i64, what: &str) {
         if let Ty::Struct(_) = ty {
             let size = self.layouts.size_of(ty);
-            self.copy(size, "%rax", 0, base, offset, what);
+            self.copy(size, Reg::Rax, 0, base, offset, what);
         } else if !self.is_zero_sized(ty) {
-            let store = format!("movq %rax, {offset}({base})");
-            self.emit(&format!("{store:<27}# {what}"));
+            self.emit_with(Inst::Mov(reg(Reg::Rax), Operand::mem(base, offset)), what);
         }
     }
 
@@ -879,21 +964,27 @@ impl<'a> Codegen<'a> {
     fn copy(
         &mut self,
         size: usize,
-        src: &str,
+        src: Reg,
         src_offset: i64,
-        dst: &str,
+        dst: Reg,
         dst_offset: i64,
         what: &str,
     ) {
         if size == 0 {
             return;
         }
-        self.emit(&format!("# copy {size} bytes to {what}"));
+        self.emit_comment(format!("copy {size} bytes to {what}"));
         let mut done = 0;
         while done < size {
             let step = done as i64;
-            self.emit(&format!("movq {}({src}), %r11", src_offset + step));
-            self.emit(&format!("movq %r11, {}({dst})", dst_offset + step));
+            self.emit(Inst::Mov(
+                Operand::mem(src, src_offset + step),
+                reg(Reg::R11),
+            ));
+            self.emit(Inst::Mov(
+                reg(Reg::R11),
+                Operand::mem(dst, dst_offset + step),
+            ));
             done += 8;
         }
     }
@@ -911,10 +1002,10 @@ impl<'a> Codegen<'a> {
         let end = format!(".L.if_end.{id}");
 
         self.expr(cond)?;
-        self.emit("testq %rax, %rax");
-        self.emit(&format!("je {else_label}"));
+        self.emit(Inst::Test(reg(Reg::Rax), reg(Reg::Rax)));
+        self.emit(Inst::Jcc(Cond::E, else_label.clone()));
         self.block(then_block)?;
-        self.emit(&format!("jmp {end}"));
+        self.emit(Inst::Jmp(end.clone()));
         self.emit_label(&else_label);
         match else_branch {
             Some(ElseBranch::Block(block)) => self.block(block)?,
@@ -949,8 +1040,7 @@ impl<'a> Codegen<'a> {
         let mut hidden = 0;
         if let Ty::Struct(_) = self.program.fns[func.0].ret_ty {
             let temp = self.frame.value_temps[&(call as *const Expr)];
-            let lea = format!("leaq {temp}(%rbp), %rax");
-            self.emit(&format!("{lea:<27}# hidden return pointer"));
+            self.emit_with(Inst::Lea(rbp(temp), Reg::Rax), "hidden return pointer");
             self.push_rax();
             hidden = 1;
         }
@@ -969,9 +1059,8 @@ impl<'a> Codegen<'a> {
             self.expr(arg)?;
             if let Ty::Struct(_) = arg.ty {
                 let temp = self.frame.arg_temps[&(arg as *const Expr)];
-                self.store_rax(arg.ty, "%rbp", temp, "the argument copy");
-                let lea = format!("leaq {temp}(%rbp), %rax");
-                self.emit(&format!("{lea:<27}# pass the copy's address"));
+                self.store_rax(arg.ty, Reg::Rbp, temp, "the argument copy");
+                self.emit_with(Inst::Lea(rbp(temp), Reg::Rax), "pass the copy's address");
             }
             self.push_rax();
         }
@@ -980,7 +1069,10 @@ impl<'a> Codegen<'a> {
         //    the stack arguments still to be pushed in step 3.
         let padding = (self.depth + stack_args) % 2;
         if padding == 1 {
-            self.emit("subq $8, %rsp              # align the stack for the call");
+            self.emit_with(
+                Inst::Sub(imm(8), reg(Reg::Rsp)),
+                "align the stack for the call",
+            );
             self.depth += 1;
         }
 
@@ -992,10 +1084,10 @@ impl<'a> Codegen<'a> {
         while index > ARG_REGISTERS.len() {
             index -= 1;
             let offset = 8 * (count - 1 - index) + 8 * padding + 8 * pushed;
-            self.emit(&format!(
-                "pushq {offset}(%rsp)          # argument {}",
-                index + 1 - hidden
-            ));
+            self.lines.push(Line {
+                inst: Inst::Push(Operand::mem(Reg::Rsp, offset as i64)),
+                comment: Some((format!("argument {}", index + 1 - hidden), Gap::Spaces(10))),
+            });
             self.depth += 1;
             pushed += 1;
         }
@@ -1004,15 +1096,18 @@ impl<'a> Codegen<'a> {
         let in_registers = count.min(ARG_REGISTERS.len());
         for index in 0..in_registers {
             let offset = 8 * (count - 1 - index) + 8 * padding + 8 * stack_args;
-            self.emit(&format!("movq {offset}(%rsp), {}", ARG_REGISTERS[index]));
+            self.emit(Inst::Mov(
+                Operand::mem(Reg::Rsp, offset as i64),
+                reg(ARG_REGISTERS[index]),
+            ));
         }
 
-        self.emit(&format!("call _fe_{name}"));
+        self.emit(Inst::Call(format!("_fe_{name}")));
 
         // 5. Drop the arguments, the padding and the stack-argument copies.
         let dropped = count + padding + stack_args;
         if dropped > 0 {
-            self.emit(&format!("addq ${}, %rsp", 8 * dropped));
+            self.emit(Inst::Add(imm(8 * dropped as i64), reg(Reg::Rsp)));
             self.depth -= dropped;
         }
         Ok(())
@@ -1029,11 +1124,18 @@ impl<'a> Codegen<'a> {
                 "or_end"
             });
             self.expr(lhs)?;
-            self.emit("testq %rax, %rax");
+            self.emit(Inst::Test(reg(Reg::Rax), reg(Reg::Rax)));
+            // (These two comments keep their original spacing.)
             if op == BinaryOp::And {
-                self.emit(&format!("je {end}               # false && _ is false"));
+                self.lines.push(Line {
+                    inst: Inst::Jcc(Cond::E, end.clone()),
+                    comment: Some(("false && _ is false".to_string(), Gap::Spaces(15))),
+                });
             } else {
-                self.emit(&format!("jne {end}              # true || _ is true"));
+                self.lines.push(Line {
+                    inst: Inst::Jcc(Cond::Ne, end.clone()),
+                    comment: Some(("true || _ is true".to_string(), Gap::Spaces(14))),
+                });
             }
             self.expr(rhs)?;
             self.emit_label(&end);
@@ -1044,31 +1146,33 @@ impl<'a> Codegen<'a> {
         self.expr(lhs)?;
         self.push_rax();
         self.expr(rhs)?;
-        self.emit("movq %rax, %rdi");
-        self.pop("%rax");
+        self.emit(Inst::Mov(reg(Reg::Rax), reg(Reg::Rdi)));
+        self.pop(Reg::Rax);
 
+        let rdi = reg(Reg::Rdi);
+        let rax = reg(Reg::Rax);
         match op {
             // Rust's release-mode semantics: + - * wrap on overflow.
-            BinaryOp::Add => self.emit("addq %rdi, %rax"),
-            BinaryOp::Sub => self.emit("subq %rdi, %rax"),
-            BinaryOp::Mul => self.emit("imulq %rdi, %rax"),
+            BinaryOp::Add => self.emit(Inst::Add(rdi, rax)),
+            BinaryOp::Sub => self.emit(Inst::Sub(rdi, rax)),
+            BinaryOp::Mul => self.emit(Inst::Imul(rdi, rax)),
             BinaryOp::Div | BinaryOp::Rem => self.division(op),
-            BinaryOp::Eq => self.compare("sete"),
-            BinaryOp::Ne => self.compare("setne"),
-            BinaryOp::Lt => self.compare("setl"),
-            BinaryOp::Le => self.compare("setle"),
-            BinaryOp::Gt => self.compare("setg"),
-            BinaryOp::Ge => self.compare("setge"),
+            BinaryOp::Eq => self.compare(Cond::E),
+            BinaryOp::Ne => self.compare(Cond::Ne),
+            BinaryOp::Lt => self.compare(Cond::L),
+            BinaryOp::Le => self.compare(Cond::Le),
+            BinaryOp::Gt => self.compare(Cond::G),
+            BinaryOp::Ge => self.compare(Cond::Ge),
             BinaryOp::And | BinaryOp::Or => unreachable!("handled above"),
         }
         Ok(())
     }
 
-    /// %rax = (%rax <cc> %rdi) as 0 or 1, with signed comparisons.
-    fn compare(&mut self, set_instruction: &str) {
-        self.emit("cmpq %rdi, %rax");
-        self.emit(&format!("{set_instruction} %al"));
-        self.emit("movzbq %al, %rax");
+    /// %rax = (%rax <cond> %rdi) as 0 or 1, with signed comparisons.
+    fn compare(&mut self, cond: Cond) {
+        self.emit(Inst::Cmp(reg(Reg::Rdi), reg(Reg::Rax)));
+        self.emit(Inst::Setcc(cond, Reg::Al));
+        self.emit(Inst::Movzb(Reg::Al, Reg::Rax));
     }
 
     /// %rax = %rax / %rdi or %rax % %rdi, truncating toward zero like Rust.
@@ -1083,37 +1187,46 @@ impl<'a> Codegen<'a> {
             (Panic::RemainderByZero, Panic::RemainderOverflow)
         };
         let ok = self.new_label("div_ok");
-        self.emit("testq %rdi, %rdi");
-        self.emit_panic_jump("jz", by_zero);
-        self.emit("cmpq $-1, %rdi");
-        self.emit(&format!("jne {ok}"));
-        self.emit("movabsq $-9223372036854775808, %rcx");
-        self.emit("cmpq %rcx, %rax");
-        self.emit_panic_jump("je", overflow);
+        self.emit(Inst::Test(reg(Reg::Rdi), reg(Reg::Rdi)));
+        self.emit_panic_jump(Cond::Z, by_zero);
+        self.emit(Inst::Cmp(imm(-1), reg(Reg::Rdi)));
+        self.emit(Inst::Jcc(Cond::Ne, ok.clone()));
+        self.emit(Inst::Movabs(imm(i64::MIN), Reg::Rcx));
+        self.emit(Inst::Cmp(reg(Reg::Rcx), reg(Reg::Rax)));
+        self.emit_panic_jump(Cond::E, overflow);
         self.emit_label(&ok);
-        self.emit("cqo                        # sign-extend %rax into %rdx:%rax");
-        self.emit("idivq %rdi                 # quotient in %rax, remainder in %rdx");
+        self.emit_with(Inst::Cqo, "sign-extend %rax into %rdx:%rax");
+        self.emit_with(
+            Inst::Idiv(reg(Reg::Rdi)),
+            "quotient in %rax, remainder in %rdx",
+        );
         if op == BinaryOp::Rem {
-            self.emit("movq %rdx, %rax");
+            self.emit(Inst::Mov(reg(Reg::Rdx), reg(Reg::Rax)));
         }
     }
 
     /// `movq` takes a sign-extended 32-bit immediate; larger values need
     /// `movabsq`.
     fn load_immediate(&mut self, value: i64) {
-        if value >= i32::MIN as i64 && value <= i32::MAX as i64 {
-            self.emit(&format!("movq ${value}, %rax"));
+        if fits_in_32_bits(value) {
+            self.emit(Inst::Mov(imm(value), reg(Reg::Rax)));
         } else {
-            self.emit(&format!("movabsq ${value}, %rax"));
+            self.emit(Inst::Movabs(imm(value), Reg::Rax));
         }
     }
 }
 
+/// Can `value` be an instruction's immediate operand? Most x86-64
+/// instructions take a 32-bit immediate, sign-extended to 64 bits.
+fn fits_in_32_bits(value: i64) -> bool {
+    value >= i32::MIN as i64 && value <= i32::MAX as i64
+}
+
 /// System V integer argument registers, in order.
-const ARG_REGISTERS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
+const ARG_REGISTERS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
 
 /// What `--debug-checks` fills dead frames with.
-const POISON: &str = "0xdeadbeefdeadbeef";
+const POISON: u64 = 0xDEAD_BEEF_DEAD_BEEF;
 
 const PANIC_PREFIX: &str = "thread 'main' panicked: ";
 

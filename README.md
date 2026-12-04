@@ -285,7 +285,8 @@ src/
   typeck.rs       name resolution and type checking (AST -> HIR), with its unit tests
   hir_printer.rs  the tree printed by --hir
   layout.rs       struct sizes and field offsets, and the --layout output
-  codegen.rs      HIR -> x86-64 assembly, including the runtime
+  asm.rs          the instruction IR (Inst, Operand) and the AT&T emitter
+  codegen.rs      HIR -> instructions, including the runtime
   driver.rs       runs `as` and `ld`, and runs the compiled program
 tests/
   cli.rs          tests of the binary's options and output (snapshots, errors, -S, -o, --run)

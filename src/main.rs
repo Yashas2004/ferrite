@@ -3,6 +3,7 @@
 //! Pipeline:
 //!   source -> lexer -> parser -> typeck -> codegen -> `as` -> `ld`
 
+mod asm;
 mod ast;
 mod ast_printer;
 mod codegen;
