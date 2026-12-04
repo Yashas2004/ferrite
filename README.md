@@ -4,7 +4,7 @@
 
 ferrite is an optimizing compiler for a subset of Rust, written from scratch in Rust with no dependencies. It compiles to x86-64 assembly and links static Linux executables that need no libc: the runtime, from `_start` to printing integers, is assembly that ferrite emits itself. Its `-O2` pipeline lowers to three-address code on a control-flow graph, then runs constant folding, liveness analysis, dead code elimination and linear-scan register allocation. Every stage has a flag that prints its output. The tests compile every program four ways and check that all four builds print the same output and exit with the same status.
 
-**At a glance:** about 16,000 lines of Rust, 343 tests (plus 65 programs run in four configurations each), and clean under `cargo clippy -D warnings`.
+**At a glance:** about 16,000 lines of Rust, 341 unit and CLI tests, plus 65 end-to-end programs each run in 4 configurations, and clean under `cargo clippy -D warnings`.
 
 ## Quick start
 
@@ -259,9 +259,9 @@ digraph "gcd" {
 | --- | --- |
 | 312 unit tests | Every module, including lexer and parser errors, type errors, the output of lowering and of each pass, liveness sets, live intervals, and allocation invariants (no two live values share a register) checked over every test program. |
 | 29 CLI tests | The binary's options, error rendering, `--help`, and snapshots of the inspection output. |
-| 65 run programs | [tests/run/](tests/run/) and [examples/](examples/). Each states its expected behaviour in header comments: `// expect: 55` (exit status), `// expect-panic: attempt to divide by zero`, `// expect-warning: ...` and `// expect-stdout: ...`. |
+| 65 end-to-end programs | [tests/run/](tests/run/) (56) and [examples/](examples/) (9), each run in 4 configurations. Each states its expected behaviour in header comments: `// expect: 55` (exit status), `// expect-panic: attempt to divide by zero`, `// expect-warning: ...` and `// expect-stdout: ...`. |
 
-**Four-configuration differential testing.** [tests/end_to_end.rs](tests/end_to_end.rs) builds every run program at `-O0`, `-O1`, `-O2`, and `-O2 --no-regalloc` (every value in memory). Each build must meet the program's expectations, and all four must agree exactly on exit status, stdout and stderr. A bug in one optimizer shows up as a disagreement with the others.
+**Four-configuration differential testing.** [tests/end_to_end.rs](tests/end_to_end.rs) builds every end-to-end program at `-O0`, `-O1`, `-O2`, and `-O2 --no-regalloc` (every value in memory). Each build must meet the program's expectations, and all four must agree exactly on exit status, stdout and stderr. A bug in one optimizer shows up as a disagreement with the others.
 
 **Runtime self-checks.** The tests build with `--debug-checks`, which adds three checks to the generated code:
 
