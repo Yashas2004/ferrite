@@ -36,6 +36,14 @@
 //!             | ";"
 //! ```
 //!
+//! Struct literals and conditions: in `if x { ... }`, the `{` could start
+//! a struct literal `x { ... }` or the `if` body. As in Rust, struct
+//! literals are not allowed directly in the condition of an `if` or
+//! `while`, so this is always the body. Inside parentheses, a block, or call
+//! arguments in a condition they are allowed again:
+//! `if (P { x: 1 }).x > 0 { ... }` works. The `no_struct_literal` flag
+//! threaded through expression parsing implements this.
+//!
 //! The parser stops at the first error.
 
 use crate::ast::{BinaryOp, Block, ElseBranch, Expr, ExprKind, Field, FnDecl, Item, Name, Param};
@@ -414,7 +422,7 @@ impl<'t> Parser<'t> {
                     // expression itself, with no operators after it.
                     let block_like = starts_block_like(self.peek_kind());
                     let expr = if block_like {
-                        self.parse_primary()?
+                        self.parse_primary(false)?
                     } else {
                         self.parse_expr()?
                     };
@@ -480,15 +488,27 @@ impl<'t> Parser<'t> {
 
     // ---- Expressions --------------------------------------------------
 
+    /// Parses an expression in which struct literals are allowed.
     fn parse_expr(&mut self) -> Result<Expr, CompileError> {
-        self.parse_expr_bp(0)
+        self.parse_expr_bp(0, false)
+    }
+
+    /// The condition of an `if` or `while`, where a `{` must start the body
+    /// rather than a struct literal.
+    fn parse_condition(&mut self) -> Result<Expr, CompileError> {
+        self.parse_expr_bp(0, true)
     }
 
     /// Pratt parser: parses an expression whose operators all bind at
     /// least as tightly as `min_bp`. See the binding power constants at the
     /// top of this file.
-    fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, CompileError> {
-        let mut lhs = self.parse_prefix()?;
+    ///
+    /// `no_struct_literal` is passed down to every operand, so it covers the
+    /// whole condition (`if a == P { ... }` does not parse `P { ... }`).
+    /// Delimited sub-expressions reset it: see `parse_paren`, `parse_block`
+    /// and call arguments.
+    fn parse_expr_bp(&mut self, min_bp: u8, no_struct_literal: bool) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_prefix(no_struct_literal)?;
         // Set when `lhs` was just built from a comparison at this level,
         // to reject chains like `a < b < c`.
         let mut lhs_is_comparison = false;
@@ -531,7 +551,7 @@ impl<'t> Parser<'t> {
             }
 
             self.advance(); // the operator
-            let rhs = self.parse_expr_bp(right_bp)?;
+            let rhs = self.parse_expr_bp(right_bp, no_struct_literal)?;
             let span = Span::new(lhs.span.start, rhs.span.end);
             let kind = match op {
                 InfixOp::Assign => ExprKind::Assign {
@@ -553,11 +573,11 @@ impl<'t> Parser<'t> {
 
     /// Parses a prefix operator and its operand, or else a primary
     /// expression.
-    fn parse_prefix(&mut self) -> Result<Expr, CompileError> {
+    fn parse_prefix(&mut self, no_struct_literal: bool) -> Result<Expr, CompileError> {
         let op = match self.peek_kind() {
             TokenKind::Minus => UnaryOp::Neg,
             TokenKind::Bang => UnaryOp::Not,
-            _ => return self.parse_primary(),
+            _ => return self.parse_primary(no_struct_literal),
         };
         let op_token = self.advance();
 
@@ -567,7 +587,7 @@ impl<'t> Parser<'t> {
             }
         }
 
-        let operand = self.parse_expr_bp(PREFIX_BP)?;
+        let operand = self.parse_expr_bp(PREFIX_BP, no_struct_literal)?;
         let span = Span::new(op_token.span.start, operand.span.end);
         let kind = ExprKind::Unary {
             op,
@@ -644,8 +664,8 @@ impl<'t> Parser<'t> {
     }
 
     /// Parses an expression that needs no operators: literals, names,
-    /// parentheses, and the keyword-introduced expressions.
-    fn parse_primary(&mut self) -> Result<Expr, CompileError> {
+    /// struct literals, parentheses, and the keyword-introduced expressions.
+    fn parse_primary(&mut self, no_struct_literal: bool) -> Result<Expr, CompileError> {
         let token = self.peek();
         match &token.kind {
             TokenKind::Int(value) => {
@@ -668,9 +688,16 @@ impl<'t> Parser<'t> {
                 self.advance();
                 Ok(expr(ExprKind::BoolLit(false), token.span))
             }
-            TokenKind::Ident(name) => {
+            TokenKind::Ident(text) => {
                 self.advance();
-                Ok(expr(ExprKind::Ident(name.clone()), token.span))
+                if self.at(&TokenKind::LBrace) && !no_struct_literal {
+                    let name = Name {
+                        text: text.clone(),
+                        span: token.span,
+                    };
+                    return self.parse_struct_literal(name);
+                }
+                Ok(expr(ExprKind::Ident(text.clone()), token.span))
             }
             TokenKind::LParen => self.parse_paren(),
             TokenKind::LBrace => {
@@ -685,12 +712,30 @@ impl<'t> Parser<'t> {
                 self.advance();
                 Ok(expr(ExprKind::Break, token.span))
             }
-            TokenKind::Return => self.parse_return(),
+            TokenKind::Return => self.parse_return(no_struct_literal),
             _ => Err(self.error_expected("expression")),
         }
     }
 
-    /// `()` or `( expr )`. A parenthesized expression is returned as the
+    /// `Name { field: value, ... }`. The name has already been consumed.
+    fn parse_struct_literal(&mut self, name: Name) -> Result<Expr, CompileError> {
+        self.expect(&TokenKind::LBrace)?;
+        let (fields, close) =
+            self.parse_comma_separated(&TokenKind::RBrace, Self::parse_field_init)?;
+        let span = Span::new(name.span.start, close.span.end);
+        Ok(expr(ExprKind::StructLit { name, fields }, span))
+    }
+
+    /// `field: value` inside a struct literal.
+    fn parse_field_init(&mut self) -> Result<(Name, Expr), CompileError> {
+        let name = self.expect_name("field name")?;
+        self.expect(&TokenKind::Colon)?;
+        let value = self.parse_expr()?;
+        Ok((name, value))
+    }
+
+    /// `()` or `( expr )`. Struct literals are allowed inside the
+    /// parentheses even within a condition. A parenthesized expression is returned as the
     /// inner expression, with its span widened to include the parentheses.
     fn parse_paren(&mut self) -> Result<Expr, CompileError> {
         let open = self.expect(&TokenKind::LParen)?;
@@ -756,19 +801,14 @@ impl<'t> Parser<'t> {
 
     /// `return` or `return expr`. The value is optional, so we only parse
     /// one if the next token can start an expression.
-    fn parse_return(&mut self) -> Result<Expr, CompileError> {
+    fn parse_return(&mut self, no_struct_literal: bool) -> Result<Expr, CompileError> {
         let return_token = self.expect(&TokenKind::Return)?;
         if !can_start_expr(self.peek_kind()) {
             return Ok(expr(ExprKind::Return(None), return_token.span));
         }
-        let value = self.parse_expr()?;
+        let value = self.parse_expr_bp(0, no_struct_literal)?;
         let span = Span::new(return_token.span.start, value.span.end);
         Ok(expr(ExprKind::Return(Some(Box::new(value))), span))
-    }
-
-    /// The condition of an `if` or `while`.
-    fn parse_condition(&mut self) -> Result<Expr, CompileError> {
-        self.parse_expr()
     }
 }
 
