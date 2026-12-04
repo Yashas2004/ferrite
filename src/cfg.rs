@@ -4,7 +4,7 @@
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::error::CompileError;
 use crate::fold;
-use crate::tac::{BinOp, Block, BlockId, Function, Inst, Operand, Terminator};
+use crate::tac::{self, BinOp, Block, BlockId, Function, Inst, Operand, Terminator, VReg};
 
 /// Each block's predecessors and successors, indexed by `BlockId`. Each
 /// list has no duplicates (a branch whose two targets are the same block
@@ -29,6 +29,10 @@ pub fn analyze(function: &Function) -> Cfg {
             continue;
         };
         for to in term.successors() {
+            // Only invalid IR (being printed for debugging) jumps outside.
+            if to.0 as usize >= count {
+                continue;
+            }
             if !succs[index].contains(&to) {
                 succs[index].push(to);
             }
@@ -234,6 +238,216 @@ pub fn merge_blocks(function: &mut Function) -> bool {
         a_block.term = term;
         changed = true;
     }
+}
+
+// ---- The pipeline ----------------------------------------------------
+
+/// The `-O2` passes over a freshly lowered function: cleanup, constant
+/// folding, cleanup again. Returns the folder's warnings.
+///
+/// In debug builds the validator runs on the lowered function and after
+/// every pass, so a pass that breaks the IR is caught where it does.
+pub fn optimize(function: &mut Function) -> Vec<CompileError> {
+    let mut check = |function: &Function, pass: &str| {
+        if cfg!(debug_assertions) {
+            if let Err(problem) = validate(function) {
+                let preds = analyze(function).preds;
+                panic!(
+                    "invalid TAC after {pass}: {problem}\n{}",
+                    tac::print_function(function, &preds)
+                );
+            }
+        }
+    };
+    check(function, "lowering");
+    cleanup(function, &mut check);
+    let mut warnings = Vec::new();
+    loop {
+        let folded = fold_constants(function, &mut warnings);
+        check(function, "fold_constants");
+        if !folded {
+            break;
+        }
+        cleanup(function, &mut check);
+    }
+    warnings
+}
+
+// ---- Validation --------------------------------------------------------
+
+/// Checks that `function` is well formed:
+///
+/// - There is an entry block, and every block has exactly one terminator
+///   (blocks hold at most one by construction; this checks there is one).
+/// - Every jump target exists.
+/// - A `Panic` is the last instruction of its block, and the terminator
+///   after it is `Unreachable`.
+/// - Every vreg and slot mentioned exists, and every vreg that is read is
+///   defined somewhere in the function (by an instruction, or as a
+///   parameter or the hidden return pointer).
+pub fn validate(function: &Function) -> Result<(), String> {
+    let count = function.blocks.len();
+    if function.entry.0 as usize >= count {
+        return Err(format!("the entry bb{} doesn't exist", function.entry.0));
+    }
+
+    let mut defined = vec![false; function.vregs.len()];
+    let mut reads: Vec<(BlockId, VReg)> = Vec::new();
+    let define = |vreg: VReg, defined: &mut Vec<bool>| -> Result<(), String> {
+        match defined.get_mut(vreg.0 as usize) {
+            Some(flag) => {
+                *flag = true;
+                Ok(())
+            }
+            None => Err(format!("v{} doesn't exist", vreg.0)),
+        }
+    };
+    for param in &function.params {
+        if let tac::Param::Scalar(vreg) = param {
+            define(*vreg, &mut defined)?;
+        }
+        if let tac::Param::Struct(slot) = param {
+            check_slot(function, *slot)?;
+        }
+    }
+    if let Some(sret) = function.sret {
+        define(sret, &mut defined)?;
+    }
+
+    for (index, block) in function.blocks.iter().enumerate() {
+        let id = BlockId(index as u32);
+        let Some(term) = &block.term else {
+            return Err(format!("bb{index} has no terminator"));
+        };
+        for target in term.successors() {
+            if target.0 as usize >= count {
+                return Err(format!(
+                    "bb{index} jumps to bb{}, which doesn't exist",
+                    target.0
+                ));
+            }
+        }
+        for (position, inst) in block.insts.iter().enumerate() {
+            if let Inst::Panic { .. } = inst {
+                if position + 1 != block.insts.len() {
+                    return Err(format!(
+                        "bb{index}: a panic is followed by more instructions"
+                    ));
+                }
+                if *term != Terminator::Unreachable {
+                    return Err(format!(
+                        "bb{index}: a panic is followed by a terminator other than `unreachable`"
+                    ));
+                }
+            }
+            if let Some(dst) = inst_def(inst) {
+                define(dst, &mut defined)?;
+            }
+            if let Inst::SlotAddr { slot, .. } = inst {
+                check_slot(function, *slot)?;
+            }
+            for vreg in inst_reads(inst) {
+                reads.push((id, vreg));
+            }
+        }
+        for vreg in term_reads(term) {
+            reads.push((id, vreg));
+        }
+    }
+
+    for (block, vreg) in reads {
+        match defined.get(vreg.0 as usize) {
+            None => {
+                return Err(format!(
+                    "bb{} reads v{}, which doesn't exist",
+                    block.0, vreg.0
+                ));
+            }
+            Some(false) => {
+                return Err(format!(
+                    "bb{} reads {}, which is never defined",
+                    block.0,
+                    function.vreg_name(vreg)
+                ));
+            }
+            Some(true) => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_slot(function: &Function, slot: tac::Slot) -> Result<(), String> {
+    if slot.0 as usize >= function.slots.len() {
+        return Err(format!("slot {} doesn't exist", slot.0));
+    }
+    Ok(())
+}
+
+/// The vreg an instruction writes, if any.
+pub fn inst_def(inst: &Inst) -> Option<VReg> {
+    match inst {
+        Inst::Copy { dst, .. }
+        | Inst::BinOp { dst, .. }
+        | Inst::Unary { dst, .. }
+        | Inst::Load { dst, .. }
+        | Inst::SlotAddr { dst, .. } => Some(*dst),
+        Inst::Call { dst, .. } => *dst,
+        Inst::Store { .. } | Inst::CopyBytes { .. } | Inst::Panic { .. } => None,
+    }
+}
+
+/// The vregs an instruction reads.
+pub fn inst_reads(inst: &Inst) -> Vec<VReg> {
+    let mut reads = Vec::new();
+    let operand = |operand: Operand, reads: &mut Vec<VReg>| {
+        if let Operand::VReg(vreg) = operand {
+            reads.push(vreg);
+        }
+    };
+    match inst {
+        Inst::Copy { src, .. } => operand(*src, &mut reads),
+        Inst::BinOp { a, b, .. } => {
+            operand(*a, &mut reads);
+            operand(*b, &mut reads);
+        }
+        Inst::Unary { a, .. } => operand(*a, &mut reads),
+        Inst::Load { addr, .. } => reads.push(*addr),
+        Inst::Store { addr, src, .. } => {
+            reads.push(*addr);
+            operand(*src, &mut reads);
+        }
+        Inst::SlotAddr { .. } | Inst::Panic { .. } => {}
+        Inst::CopyBytes { dst, src, .. } => {
+            reads.push(*dst);
+            reads.push(*src);
+        }
+        Inst::Call { args, sret, .. } => {
+            for arg in args {
+                operand(*arg, &mut reads);
+            }
+            if let Some(sret) = sret {
+                reads.push(*sret);
+            }
+        }
+    }
+    reads
+}
+
+/// The vregs a terminator reads.
+pub fn term_reads(term: &Terminator) -> Vec<VReg> {
+    let mut reads = Vec::new();
+    match term {
+        Terminator::Branch { a, b, .. } => {
+            for operand in [a, b] {
+                if let Operand::VReg(vreg) = operand {
+                    reads.push(*vreg);
+                }
+            }
+        }
+        Terminator::Return(Some(Operand::VReg(vreg))) => reads.push(*vreg),
+        Terminator::Return(_) | Terminator::Jump(_) | Terminator::Unreachable => {}
+    }
+    reads
 }
 
 // ---- Constant folding ------------------------------------------------
@@ -606,5 +820,85 @@ mod tests {
         // Folding again warns no more.
         fold_constants(&mut f, &mut warnings);
         assert_eq!(warnings.len(), 1);
+    }
+
+    fn panic_inst() -> Inst {
+        Inst::Panic {
+            panic: crate::codegen::Panic::DivideByZero,
+            span: crate::span::Span::new(0, 0),
+        }
+    }
+
+    #[test]
+    fn the_validator_accepts_a_well_formed_function() {
+        let f = function(vec![
+            block(vec![set(1, 1)], branch(v(0), v(1), 1, 2)),
+            block(vec![], Terminator::Return(Some(v(1)))),
+            block(vec![panic_inst()], Terminator::Unreachable),
+        ]);
+        assert_eq!(validate(&f), Ok(()));
+    }
+
+    #[test]
+    fn the_validator_rejects_each_kind_of_malformed_ir() {
+        let cases: Vec<(Function, &str)> = vec![
+            (
+                function(vec![Block {
+                    insts: vec![],
+                    term: None,
+                }]),
+                "bb0 has no terminator",
+            ),
+            (
+                function(vec![block(vec![], jump(5))]),
+                "bb0 jumps to bb5, which doesn't exist",
+            ),
+            (
+                function(vec![block(
+                    vec![panic_inst(), set(1, 1)],
+                    Terminator::Unreachable,
+                )]),
+                "bb0: a panic is followed by more instructions",
+            ),
+            (
+                function(vec![block(vec![panic_inst()], ret(0))]),
+                "bb0: a panic is followed by a terminator other than `unreachable`",
+            ),
+            (
+                // v2 is read but nothing assigns it.
+                function(vec![block(vec![set(1, 1)], Terminator::Return(Some(v(2))))]),
+                "bb0 reads v2, which is never defined",
+            ),
+            (
+                function(vec![block(vec![set(9, 1)], ret(0))]),
+                "v9 doesn't exist",
+            ),
+            (
+                function(vec![block(
+                    vec![Inst::SlotAddr {
+                        dst: VReg(1),
+                        slot: crate::tac::Slot(3),
+                    }],
+                    ret(0),
+                )]),
+                "slot 3 doesn't exist",
+            ),
+        ];
+        for (f, problem) in cases {
+            assert_eq!(validate(&f), Err(problem.to_string()));
+        }
+        let mut no_entry = function(vec![block(vec![], ret(0))]);
+        no_entry.entry = BlockId(1);
+        assert_eq!(
+            validate(&no_entry),
+            Err("the entry bb1 doesn't exist".to_string())
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid TAC after lowering: bb0 jumps to bb7")]
+    fn optimize_stops_at_the_first_invalid_ir() {
+        let mut f = function(vec![block(vec![], jump(7))]);
+        optimize(&mut f);
     }
 }
