@@ -111,32 +111,54 @@ fn run_programs() {
 #[test]
 fn examples_run() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let primes = [
+        "2", "3", "5", "7", "11", "13", "17", "19", "23", "29", "31", "37", "41", "43", "47",
+    ];
+    let corners = ["2", "3", "12", "3", "12", "8", "2", "8", "true", "false"];
     // Each example's name, exit status and stdout lines.
-    let examples: [(&str, i32, &[&str]); 6] = [
-        ("fib.rs", 55, &[]),
-        ("factorial.rs", 120, &[]),
-        ("gcd.rs", 21, &[]),
-        ("primes.rs", 25, &[]),
-        ("point.rs", 33, &[]),
-        ("rect.rs", 60, &[]),
+    let examples = [
+        ("fib.rs", 55, Vec::new()),
+        ("factorial.rs", 120, Vec::new()),
+        ("gcd.rs", 21, Vec::new()),
+        ("primes.rs", 25, Vec::new()),
+        ("point.rs", 33, Vec::new()),
+        ("rect.rs", 60, Vec::new()),
+        ("primes_print.rs", 15, lines(&primes)),
+        ("collatz.rs", 112, collatz(27)),
+        ("structs_print.rs", 50, lines(&corners)),
     ];
     let mut failures = Vec::new();
     for (name, status, stdout) in examples {
         let path = root.join("examples").join(name);
-        let mut lines = Vec::new();
-        for line in stdout {
-            lines.push(line.to_string());
-        }
         let spec = Spec {
             expectation: Expectation::Status(status),
             warnings: Vec::new(),
-            stdout: lines,
+            stdout,
         };
         if let Err(message) = check_spec(&path, &spec) {
             failures.push(format!("{name}: {message}"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+fn lines(strs: &[&str]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in strs {
+        lines.push(line.to_string());
+    }
+    lines
+}
+
+/// The Collatz sequence from `n` down to 1, computed here rather than
+/// typed out, as `collatz.rs` must print it.
+fn collatz(mut n: i64) -> Vec<String> {
+    let mut sequence = vec![n.to_string()];
+    while n != 1 {
+        n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 };
+        sequence.push(n.to_string());
+    }
+    sequence
 }
 
 fn file_name(path: &Path) -> String {

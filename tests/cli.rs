@@ -27,6 +27,9 @@ fn examples_type_check() {
         ("examples/gcd.rs", "type-checked 2 items OK\n"),
         ("examples/primes.rs", "type-checked 2 items OK\n"),
         ("examples/rect.rs", "type-checked 7 items OK\n"),
+        ("examples/primes_print.rs", "type-checked 2 items OK\n"),
+        ("examples/collatz.rs", "type-checked 2 items OK\n"),
+        ("examples/structs_print.rs", "type-checked 6 items OK\n"),
     ];
     for (path, expected) in examples {
         let output = ferrite(&[path]);
