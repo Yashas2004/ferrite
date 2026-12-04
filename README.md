@@ -7,12 +7,13 @@ The goal is a small, readable compiler with every stage written by hand: a lexer
 
 ## Status
 
-**Phases 1 to 5 are done:** the lexer, parser, type checker, and code generation for the whole subset, structs included.
+**Phases 1 to 6 are done:** the lexer, parser, type checker, code generation for the whole subset (structs included), and an optimizer behind `-O`.
 
 Building programs needs x86-64 Linux and GNU binutils (`as` and `ld`).
 
 ```sh
 cargo run -- examples/fib.rs --run      # build, run, print "exit status: 55", exit with 55
+cargo run -- examples/fib.rs -O --run   # the same, optimized (-O and -O1 are the same; -O0 is the default)
 cargo run -- examples/fib.rs -o fib     # build the executable ./fib
 cargo run -- examples/fib.rs -S         # write the assembly to examples/fib.s
 cargo run -- examples/fib.rs -S -o x.s  # write the assembly to x.s
@@ -268,6 +269,119 @@ _fe_fib:
     ...
 ```
 
+## Optimization (`-O1`)
+
+`-O` (or `-O1`) runs three passes. `-O0`, the default, runs none, and its output is exactly that of the plain stack machine.
+
+1. **Constant folding** on the HIR (`fold.rs`), bottom-up and repeated until nothing changes. Operators on literals are computed with Rust's runtime semantics: `+ - *` wrap, `/ %` truncate. `&&` and `||` with a literal on the left, `if true` and `if false`, and blocks with no statements are simplified. `x + 0`, `x - 0`, `x * 1` and `x * 0` are simplified when `x` is *pure*: no calls, assignments, `break`, `return`, loops, or divisions that might panic. So `f() * 0` still calls `f`. A replacement always has the type of what it replaces, so `if true { return 1; }` (type `()`, block type `!`) stays as it is. A division or remainder that would panic is never folded. It still panics at runtime, and the compiler warns:
+
+   ```text
+   warning: this operation will panic at runtime
+    --> tests/run/opt_literal_divide_by_zero.rs:9:9
+     |
+   9 |     a + 7 / (3 - 3)
+     |         ^^^^^^^^^^^
+     = note: attempt to divide by zero
+   ```
+
+2. **Smarter code for common shapes** (`codegen.rs`):
+   - When the right operand of a binary operator is a literal that fits in 32 bits, or a scalar local, it is used in place (`addq $2, %rax`, `cmpq -8(%rbp), %rax`, `imulq $3, %rax`) instead of being pushed and popped.
+   - Dividing by a literal other than 0 and -1 skips the panic checks.
+   - A comparison used directly as an `if` or `while` condition becomes `cmpq` and a jump on the inverted condition, with no 0/1 value made. `&&`, `||` and `!` in conditions become chains of such jumps.
+
+3. **Peephole rewrites** on each function's instructions (`peephole.rs`), repeated until none applies:
+   - `push X; pop R` becomes `mov X, R`.
+   - `mov A, B; mov B, A` loses the second move.
+   - `mov R, R` is dropped.
+   - A `jmp` to the label right after it is dropped.
+   - Code after `jmp` or `ret`, up to the next label, is dropped.
+   - Local labels nothing jumps to are dropped.
+
+   Pairs must be adjacent (only comments may sit between them), so nothing is rewritten across a label or a call.
+
+Code generation builds instructions as data (`asm.rs`: `Inst`, `Operand`, `Cond`), one list per function, and prints them at the end. This is what lets the peephole pass inspect them.
+
+The end-to-end tests run every program in `tests/run/` and every example at both `-O0` and `-O1`, with `--debug-checks`. The exit status and panic message must match the expectation and be identical at both levels.
+
+### Benchmark
+
+`bench/run.sh` builds `bench/fib35.rs` (naive recursive `fib(35)`, about 30 million calls, exit status `fib(35) % 256` = 201) at both levels. It times 5 runs of each with bash's `time`, then counts the instructions in `_fe_fib`, leaving out comments, labels and directives. One run, on an Intel Core i5-13450HX under WSL2:
+
+```text
+== -O0
+run 1: 0.090 s
+run 2: 0.060 s
+run 3: 0.062 s
+run 4: 0.066 s
+run 5: 0.079 s
+== -O1
+run 1: 0.068 s
+run 2: 0.065 s
+run 3: 0.059 s
+run 4: 0.097 s
+run 5: 0.068 s
+== instructions in _fe_fib
+-O0: 44
+-O1: 29
+```
+
+The function shrinks by a third, from 44 to 29 instructions, but the running time doesn't change beyond the noise. What the optimizer removed is cheap for the CPU: register shuffles, `set`/`movzbq` and a `test`, all of which execute in parallel with the work that matters. Each call still pays for the same stack traffic: argument push and reload, frame setup, and spilling `n` to its slot and reloading it. Calls dominate this benchmark. Register allocation and a cheaper calling sequence would be the next step. They are not part of `-O1`.
+
+`fib` at both levels, without comments:
+
+```text
+-O0                        -O1
+---                        ---
+_fe_fib:                   _fe_fib:
+    pushq %rbp                 pushq %rbp
+    movq %rsp, %rbp            movq %rsp, %rbp
+    subq $16, %rsp             subq $16, %rsp
+    movq %rdi, -8(%rbp)        movq %rdi, -8(%rbp)
+    movq -8(%rbp), %rax        movq -8(%rbp), %rax
+    pushq %rax                 cmpq $2, %rax
+    movq $2, %rax              jge .L.else.0
+    movq %rax, %rdi            movq -8(%rbp), %rax
+    popq %rax                  jmp .L.if_end.0
+    cmpq %rdi, %rax        .L.else.0:
+    setl %al                   movq -8(%rbp), %rax
+    movzbq %al, %rax           subq $1, %rax
+    testq %rax, %rax           pushq %rax
+    je .L.else.0               subq $8, %rsp
+    movq -8(%rbp), %rax        movq 8(%rsp), %rdi
+    jmp .L.if_end.0            call _fe_fib
+.L.else.0:                     addq $16, %rsp
+    movq -8(%rbp), %rax        pushq %rax
+    pushq %rax                 movq -8(%rbp), %rax
+    movq $1, %rax              subq $2, %rax
+    movq %rax, %rdi            pushq %rax
+    popq %rax                  movq 0(%rsp), %rdi
+    subq %rdi, %rax            call _fe_fib
+    pushq %rax                 addq $8, %rsp
+    subq $8, %rsp              movq %rax, %rdi
+    movq 8(%rsp), %rdi         popq %rax
+    call _fe_fib               addq %rdi, %rax
+    addq $16, %rsp         .L.if_end.0:
+    pushq %rax                 movq %rbp, %rsp
+    movq -8(%rbp), %rax        popq %rbp
+    pushq %rax                 ret
+    movq $2, %rax
+    movq %rax, %rdi
+    popq %rax
+    subq %rdi, %rax
+    pushq %rax
+    movq 0(%rsp), %rdi
+    call _fe_fib
+    addq $8, %rsp
+    movq %rax, %rdi
+    popq %rax
+    addq %rdi, %rax
+.L.if_end.0:
+.L.return.fib:
+    movq %rbp, %rsp
+    popq %rbp
+    ret
+```
+
 ## Project layout
 
 ```text
@@ -292,9 +406,12 @@ src/
   driver.rs       runs `as` and `ld`, and runs the compiled program
 tests/
   cli.rs          tests of the binary's options and output (snapshots, errors, -S, -o, --run)
-  end_to_end.rs   compiles and runs every program in tests/run/ and checks its exit status
+  end_to_end.rs   compiles and runs every program in tests/run/ at -O0 and -O1 and checks its exit status
   run/            programs whose first line states their expected exit status or panic
   fixtures/       programs that must fail to compile, and the expected --hir output
+bench/
+  fib35.rs        fib(35), the benchmark
+  run.sh          builds it at -O0 and -O1, times it, counts fib's instructions
 examples/
   fib.rs          recursive Fibonacci
   factorial.rs    factorial with a while loop
@@ -311,4 +428,5 @@ examples/
 3. **Type checker** (done). Two passes: first collect declarations, then check bodies with a scope stack. Produces the HIR, with the `--hir` flag. Error recovery is left for later, as in the parser.
 4. **Code generation for scalars** (done). A stack machine over the HIR, the System V calling convention including stack arguments, runtime panics for division, a no-libc runtime, the `-S`, `-o` and `--run` options, and an end-to-end test suite.
 5. **Structs** (done). Memory layout with `--layout`, per-function frames with temps, struct literals evaluated in source order, field access, copies on `let`, assignment and argument passing, and struct returns through a hidden pointer.
-6. **Tooling.** Better diagnostics and error recovery.
+6. **Optimizer** (done). An instruction IR, `-O1` with constant folding, immediate and memory operands, compare-and-branch fusion and a peephole pass, `--debug-checks` with frame poisoning, differential end-to-end tests at `-O0` and `-O1`, and a benchmark.
+7. **Tooling.** Better diagnostics and error recovery.
