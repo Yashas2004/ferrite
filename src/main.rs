@@ -7,11 +7,13 @@ mod ast;
 mod ast_printer;
 mod codegen;
 mod error;
+mod hir;
 mod lexer;
 mod parser;
 mod span;
 mod token;
 mod typeck;
+mod types;
 
 use std::process::ExitCode;
 
