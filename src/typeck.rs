@@ -229,3 +229,85 @@ fn check_main(decls: &Declarations, program: &ast::Program) -> Result<FnId, Comp
     }
     Ok(id)
 }
+
+/// Rejects structs that contain themselves by value, directly
+/// (`struct A { a: A }`) or through other structs
+/// (`struct A { b: B } struct B { a: A }`). Such a struct would need
+/// infinite size.
+fn check_recursive_structs(decls: &Declarations) -> Result<(), CompileError> {
+    let mut states = vec![VisitState::Unvisited; decls.structs.len()];
+    let mut path = Vec::new();
+    for index in 0..decls.structs.len() {
+        if states[index] != VisitState::Unvisited {
+            continue;
+        }
+        if let Some((id, field_index)) = find_cycle(decls, StructId(index), &mut states, &mut path)
+        {
+            let name = &decls.structs[id.0].name;
+            let field = &decls.struct_decls[id.0].fields[field_index];
+            return Err(CompileError::new(
+                format!("recursive type `{name}` has infinite size"),
+                field.span,
+            )
+            .with_note_at(
+                decls.struct_decls[id.0].name.span,
+                format!("`{name}` is declared here"),
+            )
+            .with_note(
+                "a struct cannot contain itself by value, directly or through another struct",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Unvisited,
+    /// On the current depth-first search path.
+    InProgress,
+    Done,
+}
+
+/// Depth-first search from `id` along struct-typed fields. `path` holds the
+/// `(struct, field index)` edges taken to reach `id`.
+///
+/// When a field leads back to a struct on the current path, there is a
+/// cycle. Returns the struct where the cycle starts and its field that
+/// leads into the cycle: for `A { b: B } B { a: A }` searched from `A`,
+/// that is `A` and its field `b`.
+fn find_cycle(
+    decls: &Declarations,
+    id: StructId,
+    states: &mut Vec<VisitState>,
+    path: &mut Vec<(StructId, usize)>,
+) -> Option<(StructId, usize)> {
+    states[id.0] = VisitState::InProgress;
+    let fields = &decls.structs[id.0].fields;
+    for field_index in 0..fields.len() {
+        let Ty::Struct(target) = fields[field_index].ty else {
+            continue;
+        };
+        path.push((id, field_index));
+        match states[target.0] {
+            VisitState::InProgress => {
+                // `target` is on the path: the cycle starts at its edge.
+                for &(on_path, edge_field) in path.iter() {
+                    if on_path == target {
+                        return Some((on_path, edge_field));
+                    }
+                }
+                unreachable!("a struct in progress is always on the path");
+            }
+            VisitState::Unvisited => {
+                if let Some(cycle) = find_cycle(decls, target, states, path) {
+                    return Some(cycle);
+                }
+            }
+            VisitState::Done => {}
+        }
+        path.pop();
+    }
+    states[id.0] = VisitState::Done;
+    None
+}
