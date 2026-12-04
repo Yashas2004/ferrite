@@ -116,7 +116,7 @@ fn is_safe_divisor(divisor: &Expr) -> bool {
 }
 
 /// If `lhs op rhs` panics, the panic message.
-fn division_panic(op: BinaryOp, lhs: i64, rhs: i64) -> Option<&'static str> {
+pub fn division_panic(op: BinaryOp, lhs: i64, rhs: i64) -> Option<&'static str> {
     let divide = op == BinaryOp::Div;
     if rhs == 0 {
         if divide {
@@ -342,10 +342,14 @@ impl Folder {
                 return;
             }
         }
-        self.warnings.push(
-            CompileError::warning("this operation will panic at runtime", span).with_note(message),
-        );
+        self.warnings.push(panic_warning(span, message));
     }
+}
+
+/// The warning for an operation at `span` that always panics with
+/// `message`. The TAC folder (`cfg.rs`) gives the same one.
+pub fn panic_warning(span: Span, message: &str) -> CompileError {
+    CompileError::warning("this operation will panic at runtime", span).with_note(message)
 }
 
 /// `x + 0`, `x * 1`, `x * 0` and friends, for a pure `x`.
