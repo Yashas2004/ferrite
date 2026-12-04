@@ -1,7 +1,10 @@
 //! The control-flow graph of a TAC function: analysis, and the passes
 //! that clean it up.
 
-use crate::tac::{Block, BlockId, Function, Terminator};
+use crate::ast::{BinaryOp, UnaryOp};
+use crate::error::CompileError;
+use crate::fold;
+use crate::tac::{BinOp, Block, BlockId, Function, Inst, Operand, Terminator};
 
 /// Each block's predecessors and successors, indexed by `BlockId`. Each
 /// list has no duplicates (a branch whose two targets are the same block
@@ -233,10 +236,105 @@ pub fn merge_blocks(function: &mut Function) -> bool {
     }
 }
 
+// ---- Constant folding ------------------------------------------------
+
+/// Folds instructions and branches whose operands are all immediates:
+///
+/// - `t = 3 + 4` becomes `t = 7`, with Rust's runtime semantics (as in
+///   `fold.rs`): wrapping arithmetic, truncating division. A division or
+///   remainder that would panic is left alone, with the same warning as
+///   the HIR folder (it is never reached anyway: its checks branch to a
+///   panic first).
+/// - `t = -5`, `t = !1` likewise.
+/// - `branch 1 < 2 then A else B` becomes `jump A`.
+///
+/// Returns whether anything changed, and adds warnings to `warnings`.
+pub fn fold_constants(function: &mut Function, warnings: &mut Vec<CompileError>) -> bool {
+    let mut changed = false;
+    for block in &mut function.blocks {
+        for inst in &mut block.insts {
+            if let Some(folded) = fold_inst(inst, warnings) {
+                *inst = folded;
+                changed = true;
+            }
+        }
+        if let Some(Terminator::Branch {
+            op,
+            a: Operand::Imm(a),
+            b: Operand::Imm(b),
+            then_bb,
+            else_bb,
+        }) = block.term
+        {
+            let target = if op.evaluate(a, b) { then_bb } else { else_bb };
+            block.term = Some(Terminator::Jump(target));
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The `Copy` of a constant that `inst` computes, if it can be folded.
+fn fold_inst(inst: &Inst, warnings: &mut Vec<CompileError>) -> Option<Inst> {
+    let (dst, value) = match *inst {
+        Inst::BinOp {
+            dst,
+            op,
+            a: Operand::Imm(a),
+            b: Operand::Imm(b),
+            span,
+        } => {
+            let value = match op {
+                BinOp::Add => a.wrapping_add(b),
+                BinOp::Sub => a.wrapping_sub(b),
+                BinOp::Mul => a.wrapping_mul(b),
+                BinOp::Div | BinOp::Rem => {
+                    let ast_op = if op == BinOp::Div {
+                        BinaryOp::Div
+                    } else {
+                        BinaryOp::Rem
+                    };
+                    if let Some(message) = fold::division_panic(ast_op, a, b) {
+                        let mut warned = false;
+                        for warning in warnings.iter() {
+                            if warning.span == span {
+                                warned = true;
+                            }
+                        }
+                        if !warned {
+                            warnings.push(fold::panic_warning(span, message));
+                        }
+                        return None;
+                    }
+                    if op == BinOp::Div { a / b } else { a % b }
+                }
+                BinOp::Cmp(cmp) => cmp.evaluate(a, b) as i64,
+            };
+            (dst, value)
+        }
+        Inst::Unary {
+            dst,
+            op,
+            a: Operand::Imm(a),
+        } => {
+            let value = match op {
+                UnaryOp::Neg => a.wrapping_neg(),
+                UnaryOp::Not => a ^ 1,
+            };
+            (dst, value)
+        }
+        _ => return None,
+    };
+    Some(Inst::Copy {
+        dst,
+        src: Operand::Imm(value),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tac::{CmpOp, Inst, Operand, VReg, print_function};
+    use crate::tac::{CmpOp, VReg, print_function};
 
     // Small builders for hand-written functions. Vregs are named v0, v1...
 
@@ -425,5 +523,88 @@ mod tests {
         ]);
         assert_eq!(print(&f), print(&after));
         assert!(passes_run >= 8, "at least two rounds");
+    }
+
+    fn binop(dst: u32, op: BinOp, a: Operand, b: Operand) -> Inst {
+        Inst::BinOp {
+            dst: VReg(dst),
+            op,
+            a,
+            b,
+            span: crate::span::Span::new(3, 8),
+        }
+    }
+
+    #[test]
+    fn constants_fold_like_rust_at_runtime() {
+        let before = function(vec![block(
+            vec![
+                binop(1, BinOp::Add, imm(i64::MAX), imm(1)),
+                binop(2, BinOp::Div, imm(-7), imm(2)),
+                binop(3, BinOp::Cmp(CmpOp::Le), imm(2), imm(2)),
+                binop(1, BinOp::Add, v(0), imm(1)), // not constant
+                Inst::Unary {
+                    dst: VReg(2),
+                    op: UnaryOp::Not,
+                    a: imm(1),
+                },
+            ],
+            Terminator::Return(Some(v(1))),
+        )]);
+        let after = function(vec![block(
+            vec![
+                set(1, i64::MIN),
+                set(2, -3),
+                set(3, 1),
+                binop(1, BinOp::Add, v(0), imm(1)),
+                set(2, 0),
+            ],
+            Terminator::Return(Some(v(1))),
+        )]);
+        let mut f = before;
+        let mut warnings = Vec::new();
+        assert!(fold_constants(&mut f, &mut warnings));
+        assert_eq!(print(&f), print(&after));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn constant_branches_become_jumps() {
+        let before = function(vec![
+            block(vec![], branch(imm(1), imm(2), 1, 2)),
+            block(vec![], ret(1)),
+            block(vec![], ret(2)),
+        ]);
+        // 1 < 2: the then side.
+        let after = function(vec![
+            block(vec![], jump(1)),
+            block(vec![], ret(1)),
+            block(vec![], ret(2)),
+        ]);
+        let mut f = before;
+        assert!(fold_constants(&mut f, &mut Vec::new()));
+        assert_eq!(print(&f), print(&after));
+    }
+
+    #[test]
+    fn panicking_division_is_not_folded_but_warned_about_once() {
+        let insts = vec![
+            binop(1, BinOp::Div, imm(7), imm(0)),
+            binop(2, BinOp::Rem, imm(i64::MIN), imm(-1)),
+        ];
+        let before = function(vec![block(insts, ret(0))]);
+        let mut f = before.clone();
+        let mut warnings = Vec::new();
+        assert!(!fold_constants(&mut f, &mut warnings));
+        assert_eq!(print(&f), print(&before));
+        assert_eq!(warnings.len(), 1, "both share one span: one warning");
+        assert_eq!(warnings[0].message, "this operation will panic at runtime");
+        assert_eq!(
+            warnings[0].notes,
+            vec!["attempt to divide by zero".to_string()]
+        );
+        // Folding again warns no more.
+        fold_constants(&mut f, &mut warnings);
+        assert_eq!(warnings.len(), 1);
     }
 }
