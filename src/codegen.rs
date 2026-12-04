@@ -144,11 +144,18 @@ impl<'a> Codegen<'a> {
             .push_str(&format!("    # {line}:{column}: {text}\n"));
     }
 
-    /// A fresh label such as `.L.else.12`.
+    /// A fresh label such as `.L.and_end.12`.
     fn new_label(&mut self, kind: &str) -> String {
-        let label = format!(".L.{kind}.{}", self.next_label);
+        let id = self.new_label_id();
+        format!(".L.{kind}.{id}")
+    }
+
+    /// A fresh number for a group of related labels, such as `.L.else.12`
+    /// and `.L.if_end.12`.
+    fn new_label_id(&mut self) -> usize {
+        let id = self.next_label;
         self.next_label += 1;
-        label
+        id
     }
 
     fn push_rax(&mut self) {
@@ -387,9 +394,6 @@ impl<'a> Codegen<'a> {
 
     fn expr(&mut self, expr: &Expr) -> Result<(), CompileError> {
         if let Ty::Struct(_) = expr.ty {
-            // Phase 5 note: struct literals must evaluate their fields in
-            // `eval_order` (source order), not declaration order, since
-            // field values can have effects.
             return Err(self.struct_error(expr.span));
         }
 
@@ -432,11 +436,98 @@ impl<'a> Codegen<'a> {
                 _ => return Err(self.struct_error(target.span)),
             },
             ExprKind::Call { func, args } => self.call(*func, args)?,
-            _ => {
-                return Err(CompileError::new("not supported by codegen yet", expr.span));
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => self.if_expr(cond, then_block, else_branch.as_ref())?,
+            ExprKind::While { cond, body } => {
+                let id = self.new_label_id();
+                let start = format!(".L.while.{id}");
+                let end = format!(".L.while_end.{id}");
+                self.emit_label(&start);
+                self.expr(cond)?;
+                self.emit("testq %rax, %rax");
+                self.emit(&format!("je {end}"));
+                self.loop_body(body, &end)?;
+                self.emit(&format!("jmp {start}"));
+                self.emit_label(&end);
+            }
+            ExprKind::Loop { body } => {
+                let id = self.new_label_id();
+                let start = format!(".L.loop.{id}");
+                let end = format!(".L.loop_end.{id}");
+                self.emit_label(&start);
+                self.loop_body(body, &end)?;
+                self.emit(&format!("jmp {start}"));
+                // Only reachable through a `break`.
+                self.emit_label(&end);
+            }
+            ExprKind::Break => {
+                let target = self
+                    .loops
+                    .last()
+                    .expect("typeck rejects `break` outside loops");
+                let end = target.end.clone();
+                // Drop the temporaries pushed since the loop started, e.g.
+                // the left operand in `1 + { break; }`. The code after the
+                // `break` is unreachable, so `depth` stays as it is.
+                let extra = self.depth - target.depth;
+                if extra > 0 {
+                    self.emit(&format!("addq ${}, %rsp", 8 * extra));
+                }
+                self.emit(&format!("jmp {end}"));
+            }
+            ExprKind::Field { base, .. } => {
+                // The base of a field access is always a struct.
+                return Err(self.struct_error(base.span));
+            }
+            ExprKind::StructLit { .. } => {
+                // Phase 5 note: evaluate the field values in `eval_order`
+                // (the order they were written), not in declaration order,
+                // since they can have effects.
+                unreachable!("struct literals have a struct type, rejected above");
             }
         }
         Ok(())
+    }
+
+    /// `if cond { then } else { otherwise }`. Whichever branch runs leaves
+    /// the value in %rax.
+    fn if_expr(
+        &mut self,
+        cond: &Expr,
+        then_block: &Block,
+        else_branch: Option<&ElseBranch>,
+    ) -> Result<(), CompileError> {
+        let id = self.new_label_id();
+        let else_label = format!(".L.else.{id}");
+        let end = format!(".L.if_end.{id}");
+
+        self.expr(cond)?;
+        self.emit("testq %rax, %rax");
+        self.emit(&format!("je {else_label}"));
+        self.block(then_block)?;
+        self.emit(&format!("jmp {end}"));
+        self.emit_label(&else_label);
+        match else_branch {
+            Some(ElseBranch::Block(block)) => self.block(block)?,
+            Some(ElseBranch::If(else_if)) => self.expr(else_if)?,
+            None => {}
+        }
+        self.emit_label(&end);
+        Ok(())
+    }
+
+    /// Generates a `while` or `loop` body, with `break` jumping to `end`.
+    fn loop_body(&mut self, body: &Block, end: &str) -> Result<(), CompileError> {
+        self.loops.push(LoopLabels {
+            end: end.to_string(),
+            depth: self.depth,
+        });
+        let result = self.block(body);
+        self.loops.pop();
+        result
     }
 
     /// Calls a function, following the System V calling convention:
