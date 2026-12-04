@@ -48,8 +48,19 @@ const ARG_REGISTERS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8
 /// What `--debug-checks` fills dead frames with.
 const POISON: u64 = 0xDEAD_BEEF_DEAD_BEEF;
 
-/// Where everything lives in a function's frame.
+/// Where everything lives in a function's frame, from the top:
+///
+/// - The callee-saved registers the function uses, pushed right after
+///   %rbp: the first at -8(%rbp), the next at -16(%rbp), and so on.
+/// - The spill slots, 8 bytes each.
+/// - The struct slots.
+/// - The outgoing-argument area, at 0(%rsp).
+///
+/// The total is rounded up to a multiple of 16, so that %rsp stays
+/// aligned whether an odd or even number of registers is saved.
 struct Frame {
+    /// The callee-saved registers saved, in push order.
+    saved: Vec<Reg>,
     /// `spills[i]` is the %rbp offset of spill slot i.
     spills: Vec<i64>,
     /// `slots[i]` is the %rbp offset of the start of slot i.
@@ -64,6 +75,11 @@ impl Frame {
     fn new(function: &Function, allocation: &Allocation) -> Frame {
         let mut used = 0;
         let mut description = Vec::new();
+        let saved = allocation.callee_saved_used.clone();
+        for register in &saved {
+            used += 8;
+            description.push(format!("{:<5} saved {}", -(used as i64), register.name()));
+        }
 
         // The vregs in each spill slot and in each register, by name.
         let mut spilled: Vec<Vec<String>> = vec![Vec::new(); allocation.spill_slots];
@@ -115,6 +131,7 @@ impl Frame {
         }
         let size = round_up_to_16(used + outgoing);
         Frame {
+            saved,
             spills,
             slots,
             size,
@@ -146,15 +163,6 @@ struct Backend<'f> {
     used_panics: &'f mut Vec<Panic>,
 }
 
-/// The registers the allocator may use. Only %r10 for now: it is
-/// caller-saved, so using it needs no save and restore.
-fn pool() -> Pool {
-    Pool {
-        callee_saved: Vec::new(),
-        caller_saved: regalloc::CALLER_SAVED.to_vec(),
-    }
-}
-
 /// Generates one function. `heading` goes in the comment above it, and
 /// every panic the function can raise is added to `used_panics`.
 pub fn function(
@@ -166,7 +174,7 @@ pub fn function(
     let allocation = if options.no_regalloc {
         Allocation::naive(function)
     } else {
-        regalloc::allocate(function, &pool())
+        regalloc::allocate(function, &Pool::full())
     };
     let frame = Frame::new(function, &allocation);
     let mut backend = Backend {
@@ -350,8 +358,15 @@ impl Backend<'_> {
         }
         self.emit(Inst::Push(reg(Reg::Rbp)));
         self.emit(Inst::Mov(reg(Reg::Rsp), reg(Reg::Rbp)));
-        if size > 0 {
-            self.emit(Inst::Sub(imm(size as i64), reg(Reg::Rsp)));
+        // Save the callee-saved registers this function uses, then make
+        // room for the rest of the frame.
+        let saved = self.frame.saved.clone();
+        for register in &saved {
+            self.emit(Inst::Push(reg(*register)));
+        }
+        let rest = size - 8 * saved.len();
+        if rest > 0 {
+            self.emit(Inst::Sub(imm(rest as i64), reg(Reg::Rsp)));
         }
         if self.options.debug_checks {
             self.emit(Inst::Test(imm(15), reg(Reg::Rsp)));
@@ -608,21 +623,34 @@ impl Backend<'_> {
         if self.options.debug_checks {
             self.poison_frame();
         }
+        // Restore the saved registers, last pushed first.
+        let saved = self.frame.saved.clone();
+        let mut index = saved.len();
+        while index > 0 {
+            index -= 1;
+            let offset = -8 * (index as i64 + 1);
+            self.emit(Inst::Mov(rbp(offset), reg(saved[index])));
+        }
         self.emit(Inst::Mov(reg(Reg::Rbp), reg(Reg::Rsp)));
         self.emit(Inst::Pop(reg(Reg::Rbp)));
         self.emit(Inst::Ret);
     }
 
     /// Overwrites the frame with garbage, through %r11 so that the return
-    /// value in %rax survives (see `Options::debug_checks`).
+    /// value in %rax survives (see `Options::debug_checks`). The saved
+    /// registers at the top are spared: they are still to be restored.
     fn poison_frame(&mut self) {
         let size = self.frame.size;
-        if size == 0 {
+        let saved = 8 * self.frame.saved.len();
+        if size == saved {
             return;
         }
-        self.emit(Inst::Comment(format!("poison the frame: {size} bytes")));
+        self.emit(Inst::Comment(format!(
+            "poison the frame: {} bytes",
+            size - saved
+        )));
         self.emit(Inst::Movabs(Asm::Hex(POISON), Reg::R11));
-        let mut offset = 8;
+        let mut offset = saved + 8;
         while offset <= size {
             self.emit(Inst::Mov(reg(Reg::R11), rbp(-(offset as i64))));
             offset += 8;
@@ -840,6 +868,43 @@ mod tests {
         assert!(has(&main, "jnz .L.panic.misaligned_stack"));
         assert!(has(&main, "movabsq $0xdeadbeefdeadbeef, %r11"));
         assert!(out.contains(".L.panic.misaligned_stack:"));
+    }
+
+    #[test]
+    fn used_callee_saved_registers_are_saved_and_restored() {
+        let options = Options {
+            debug_checks: true,
+            ..ALLOCATED
+        };
+        let body = body_of(&asm(FIB, options), "fib");
+        // n, t1 and t3 cross calls: %rbx, %r12 and %r13. Three pushes after
+        // %rbp's leave %rsp 8 bytes off alignment, so the frame adds 8.
+        let prologue = [
+            "pushq %rbp",
+            "movq %rsp, %rbp",
+            "pushq %rbx",
+            "pushq %r12",
+            "pushq %r13",
+            "subq $8, %rsp",
+            "testq $15, %rsp",
+        ];
+        assert_eq!(body[..prologue.len()], prologue, "{body:#?}");
+        // Poisoning spares the saved registers; they are restored in
+        // reverse.
+        let epilogue = [
+            "movabsq $0xdeadbeefdeadbeef, %r11",
+            "movq %r11, -32(%rbp)",
+            "movq -24(%rbp), %r13",
+            "movq -16(%rbp), %r12",
+            "movq -8(%rbp), %rbx",
+            "movq %rbp, %rsp",
+            "popq %rbp",
+            "ret",
+        ];
+        assert_eq!(body[body.len() - epilogue.len()..], epilogue, "{body:#?}");
+        // main uses only %r10: nothing to save.
+        let main = body_of(&asm(FIB, options), "main");
+        assert!(!has(&main, "pushq %rbx"), "{main:#?}");
     }
 
     #[test]
