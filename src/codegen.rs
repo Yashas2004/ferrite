@@ -28,6 +28,7 @@
 //! contain a `.`, which no identifier can, so they never clash with user
 //! functions: `_fe.panic`. The program's entry point is `_start`.
 
+use crate::ast::{BinaryOp, UnaryOp};
 use crate::error::CompileError;
 use crate::hir::{Block, ElseBranch, Expr, ExprKind, FnDef, LocalId, Program, Stmt, StmtKind};
 use crate::span::{LineIndex, Span};
@@ -410,11 +411,83 @@ impl<'a> Codegen<'a> {
                 self.emit(&format!("jmp {return_label}"));
             }
             ExprKind::Block(block) => self.block(block)?,
+            ExprKind::Unary { op, expr: operand } => {
+                self.expr(operand)?;
+                match op {
+                    // Two's complement negation wraps: -i64::MIN == i64::MIN.
+                    UnaryOp::Neg => self.emit("negq %rax"),
+                    // Bools are 0 or 1.
+                    UnaryOp::Not => self.emit("xorq $1, %rax"),
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs)?,
             _ => {
                 return Err(CompileError::new("not supported by codegen yet", expr.span));
             }
         }
         Ok(())
+    }
+
+    fn binary(&mut self, op: BinaryOp, lhs: &Expr, rhs: &Expr) -> Result<(), CompileError> {
+        // `&&` and `||` short-circuit: the right side runs only if the left
+        // side doesn't decide the result. Both sides are 0 or 1, so the
+        // result is whichever side ran last.
+        if op == BinaryOp::And || op == BinaryOp::Or {
+            let end = self.new_label(if op == BinaryOp::And {
+                "and_end"
+            } else {
+                "or_end"
+            });
+            self.expr(lhs)?;
+            self.emit("testq %rax, %rax");
+            if op == BinaryOp::And {
+                self.emit(&format!("je {end}               # false && _ is false"));
+            } else {
+                self.emit(&format!("jne {end}              # true || _ is true"));
+            }
+            self.expr(rhs)?;
+            self.emit_label(&end);
+            return Ok(());
+        }
+
+        // Left operand in %rax, right operand in %rdi.
+        self.expr(lhs)?;
+        self.push_rax();
+        self.expr(rhs)?;
+        self.emit("movq %rax, %rdi");
+        self.pop("%rax");
+
+        match op {
+            // Rust's release-mode semantics: + - * wrap on overflow.
+            BinaryOp::Add => self.emit("addq %rdi, %rax"),
+            BinaryOp::Sub => self.emit("subq %rdi, %rax"),
+            BinaryOp::Mul => self.emit("imulq %rdi, %rax"),
+            BinaryOp::Div | BinaryOp::Rem => self.division(op),
+            BinaryOp::Eq => self.compare("sete"),
+            BinaryOp::Ne => self.compare("setne"),
+            BinaryOp::Lt => self.compare("setl"),
+            BinaryOp::Le => self.compare("setle"),
+            BinaryOp::Gt => self.compare("setg"),
+            BinaryOp::Ge => self.compare("setge"),
+            BinaryOp::And | BinaryOp::Or => unreachable!("handled above"),
+        }
+        Ok(())
+    }
+
+    /// %rax = (%rax <cc> %rdi) as 0 or 1, with signed comparisons.
+    fn compare(&mut self, set_instruction: &str) {
+        self.emit("cmpq %rdi, %rax");
+        self.emit(&format!("{set_instruction} %al"));
+        self.emit("movzbq %al, %rax");
+    }
+
+    /// %rax = %rax / %rdi or %rax % %rdi, truncating toward zero like Rust.
+    fn division(&mut self, op: BinaryOp) {
+        self.emit("cqo                        # sign-extend %rax into %rdx:%rax");
+        self.emit("idivq %rdi                 # quotient in %rax, remainder in %rdx");
+        if op == BinaryOp::Rem {
+            self.emit("movq %rdx, %rax");
+        }
     }
 
     /// `movq` takes a sign-extended 32-bit immediate; larger values need
