@@ -85,7 +85,8 @@ Debug:
                       returns, and panic if a callee-saved register is
                       clobbered (alias: --check-stack-alignment)
   --no-regalloc       at -O2, keep every vreg in the frame instead of
-                      allocating registers, to test the allocator against
+                      allocating registers: a baseline for testing the
+                      allocator
   -h, --help          print this message
 
 Examples:
