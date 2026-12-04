@@ -12,14 +12,15 @@
 //! `expect: N` means exit status N. `expect-panic: MSG` means exit status
 //! 101 with `thread 'main' panicked: MSG` on stderr.
 //!
-//! Every program is compiled and run three times, at `-O0`, `-O1` and
-//! `-O2`, and must meet its expectation at each, with identical exit
-//! statuses and panic messages: a differential test of the optimizers. Programs are compiled
-//! with `--debug-checks`, so a misaligned call or a read from a dead frame
-//! fails loudly.
+//! Every program is compiled and run in four configurations, `-O0`,
+//! `-O1`, `-O2`, and `-O2 --no-regalloc` (every vreg in the frame), and
+//! must meet its expectation in each, with identical exit statuses and
+//! panic messages: a differential test of the optimizers and the register
+//! allocator. Programs are compiled with `--debug-checks`, so a misaligned
+//! call or a read from a dead frame fails loudly.
 //!
-//! The next lines may state warnings that `-O1` and `-O2` must print, one
-//! per line:
+//! The next lines may state warnings that every configuration but `-O0`
+//! must print, one per line:
 //!
 //! ```text
 //! // expect-warning: this operation will panic at runtime
@@ -36,8 +37,9 @@ use std::time::{Duration, Instant};
 /// How long a compiled program may run before it is killed.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Optimization levels every program is tested at.
-const LEVELS: [&str; 3] = ["-O0", "-O1", "-O2"];
+/// The configurations every program is tested in: the options passed
+/// besides `--debug-checks`.
+const CONFIGS: [&[&str]; 4] = [&["-O0"], &["-O1"], &["-O2"], &["-O2", "--no-regalloc"]];
 
 enum Expectation {
     Status(i32),
@@ -138,9 +140,10 @@ fn parse_expectation(line: &str) -> Result<Expectation, String> {
     ))
 }
 
-/// Compiles and runs the program at every level in `LEVELS`, checking
-/// each run against `expectation` and the runs against each other.
-/// `warnings` are the messages `-O1` and `-O2` must warn with.
+/// Compiles and runs the program in every configuration in `CONFIGS`,
+/// checking each run against `expectation` and the runs against each
+/// other. `warnings` are the messages every level but `-O0` must warn
+/// with.
 fn check_expectation(
     path: &Path,
     expectation: &Expectation,
@@ -148,23 +151,27 @@ fn check_expectation(
 ) -> Result<(), String> {
     let mut outcomes = Vec::new();
     let mut errors = Vec::new();
-    for level in LEVELS {
-        match compile_and_run(path, level, warnings) {
+    for config in CONFIGS {
+        let name = config.join(" ");
+        match compile_and_run(path, config, warnings) {
             Ok(outcome) => {
                 if let Err(message) = check_outcome(&outcome, expectation) {
-                    errors.push(format!("at {level}: {message}"));
+                    errors.push(format!("at {name}: {message}"));
                 }
                 outcomes.push(outcome);
             }
-            Err(message) => errors.push(format!("at {level}: {message}")),
+            Err(message) => errors.push(format!("at {name}: {message}")),
         }
     }
-    if outcomes.len() == LEVELS.len() {
-        for index in 1..LEVELS.len() {
+    if outcomes.len() == CONFIGS.len() {
+        for index in 1..CONFIGS.len() {
             if outcomes[index] != outcomes[0] {
                 errors.push(format!(
                     "{} and {} differ: {:?} vs {:?}",
-                    LEVELS[0], LEVELS[index], outcomes[0], outcomes[index]
+                    CONFIGS[0].join(" "),
+                    CONFIGS[index].join(" "),
+                    outcomes[0],
+                    outcomes[index]
                 ));
             }
         }
@@ -176,21 +183,21 @@ fn check_expectation(
     }
 }
 
-/// Compiles the program at `level` (checking its warnings), and runs it.
-fn compile_and_run(path: &Path, level: &str, warnings: &[String]) -> Result<Outcome, String> {
-    let executable = executable_path(path, level);
-    let output = compile(path, &executable, level);
+/// Compiles the program in `config` (checking its warnings), and runs it.
+fn compile_and_run(path: &Path, config: &[&str], warnings: &[String]) -> Result<Outcome, String> {
+    let executable = executable_path(path, config);
+    let output = compile(path, &executable, config);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
         return Err(format!("compilation failed:\n{stderr}"));
     }
-    check_warnings(&stderr, level, warnings)?;
+    check_warnings(&stderr, config[0], warnings)?;
     let (status, stderr) = run_with_timeout(&executable)?;
     Ok(Outcome { status, stderr })
 }
 
 /// At -O1 and -O2, the compiler must print exactly the expected warnings;
-/// at -O0, which doesn't fold, none.
+/// at -O0, which doesn't fold, none. `level` is the `-O` option.
 fn check_warnings(stderr: &str, level: &str, expected: &[String]) -> Result<(), String> {
     let mut printed = Vec::new();
     for line in stderr.lines() {
@@ -240,9 +247,9 @@ fn describe_status(status: Option<i32>) -> String {
     }
 }
 
-/// Where to put the executable for `source` built at `level`, inside
+/// Where to put the executable for `source` built in `config`, inside
 /// Cargo's temporary directory for integration tests.
-fn executable_path(source: &Path, level: &str) -> PathBuf {
+fn executable_path(source: &Path, config: &[&str]) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("end_to_end");
     fs::create_dir_all(&dir).expect("can create the output directory");
     let parent = source
@@ -252,15 +259,15 @@ fn executable_path(source: &Path, level: &str) -> PathBuf {
         .unwrap()
         .to_string_lossy();
     let stem = source.file_stem().unwrap().to_string_lossy();
-    dir.join(format!("{parent}-{stem}{level}"))
+    dir.join(format!("{parent}-{stem}{}", config.join("")))
 }
 
-fn compile(source: &Path, executable: &Path, level: &str) -> Output {
+fn compile(source: &Path, executable: &Path, config: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrite"))
         .arg(source)
         .arg("-o")
         .arg(executable)
-        .arg(level)
+        .args(config)
         .arg("--debug-checks")
         .output()
         .expect("failed to run ferrite")
