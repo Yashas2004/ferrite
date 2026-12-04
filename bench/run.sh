@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds bench/fib35.rs at -O0 and -O1, times 5 runs of each with bash's
-# `time`, and counts the instructions in _fe_fib at each level.
+# Builds bench/fib40.rs at every level in `levels`, times 5 runs of each with
+# bash's `time`, and counts the instructions in _fe_fib at each level.
 #
 # Usage: bench/run.sh   (from anywhere; needs as and ld, like ferrite)
 
@@ -12,7 +12,8 @@ ferrite=target/debug/ferrite
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-expected_status=201
+expected_status=203
+levels=(-O0 -O1)
 
 # Counts the instructions of _fe_fib in an assembly file: the lines from
 # its label to the blank line that ends it, minus comments, labels and
@@ -40,9 +41,9 @@ count_instructions() {
     echo "$count"
 }
 
-for level in -O0 -O1; do
-    "$ferrite" bench/fib35.rs "$level" -o "$work/fib$level"
-    "$ferrite" bench/fib35.rs "$level" -S -o "$work/fib$level.s"
+for level in "${levels[@]}"; do
+    "$ferrite" bench/fib40.rs "$level" -o "$work/fib$level"
+    "$ferrite" bench/fib40.rs "$level" -S -o "$work/fib$level.s"
     echo "== $level"
     for run in 1 2 3 4 5; do
         status=0
@@ -56,6 +57,6 @@ for level in -O0 -O1; do
 done
 
 echo "== instructions in _fe_fib"
-for level in -O0 -O1; do
+for level in "${levels[@]}"; do
     echo "$level: $(count_instructions "$work/fib$level.s")"
 done

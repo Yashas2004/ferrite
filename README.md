@@ -305,27 +305,27 @@ The end-to-end tests run every program in `tests/run/` and every example at both
 
 ### Benchmark
 
-`bench/run.sh` builds `bench/fib35.rs` (naive recursive `fib(35)`, about 30 million calls, exit status `fib(35) % 256` = 201) at both levels. It times 5 runs of each with bash's `time`, then counts the instructions in `_fe_fib`, leaving out comments, labels and directives. One run, on an Intel Core i5-13450HX under WSL2:
+`bench/run.sh` builds `bench/fib40.rs` (naive recursive `fib(40)`, about 331 million calls, exit status `fib(40) % 256` = 203) at each level. It times 5 runs of each with bash's `time`, then counts the instructions in `_fe_fib`, leaving out comments, labels and directives. One run, on an Intel Core i5-13450HX under WSL2:
 
 ```text
 == -O0
-run 1: 0.090 s
-run 2: 0.060 s
-run 3: 0.062 s
-run 4: 0.066 s
-run 5: 0.079 s
+run 1: 0.790 s
+run 2: 1.062 s
+run 3: 0.890 s
+run 4: 0.827 s
+run 5: 1.010 s
 == -O1
-run 1: 0.068 s
-run 2: 0.065 s
-run 3: 0.059 s
-run 4: 0.097 s
-run 5: 0.068 s
+run 1: 0.936 s
+run 2: 0.828 s
+run 3: 0.893 s
+run 4: 0.820 s
+run 5: 0.871 s
 == instructions in _fe_fib
 -O0: 44
 -O1: 29
 ```
 
-The function shrinks by a third, from 44 to 29 instructions, but the running time doesn't change beyond the noise. What the optimizer removed is cheap for the CPU: register shuffles, `set`/`movzbq` and a `test`, all of which execute in parallel with the work that matters. Each call still pays for the same stack traffic: argument push and reload, frame setup, and spilling `n` to its slot and reloading it. Calls dominate this benchmark. Register allocation and a cheaper calling sequence would be the next step. They are not part of `-O1`.
+The function shrinks by a third, from 44 to 29 instructions, but runs only 5 to 10% faster: the averages over several runs differ by about that much, and single runs vary by up to 20% under WSL. The gain is small because what the optimizer removed is cheap for the CPU: register shuffles, `set`/`movzbq` and a `test`, which execute in parallel with the work that matters. Each call still pays for the same stack traffic: argument push and reload, frame setup, and spilling `n` to its slot and reloading it. Calls dominate this benchmark. Register allocation and a cheaper calling sequence would be the next step. They are not part of `-O1`.
 
 `fib` at both levels, without comments:
 
@@ -410,7 +410,7 @@ tests/
   run/            programs whose first line states their expected exit status or panic
   fixtures/       programs that must fail to compile, and the expected --hir output
 bench/
-  fib35.rs        fib(35), the benchmark
+  fib40.rs        fib(40), the benchmark
   run.sh          builds it at -O0 and -O1, times it, counts fib's instructions
 examples/
   fib.rs          recursive Fibonacci
