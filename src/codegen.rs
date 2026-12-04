@@ -70,6 +70,7 @@ pub fn generate(program: &Program, source: &str, options: Options) -> Result<Str
         next_label: 0,
         depth: 0,
         frame: Frame::default(),
+        current_fn: FnId(0),
         return_label: String::new(),
         loops: Vec::new(),
         used_panics: Vec::new(),
@@ -288,6 +289,8 @@ struct Codegen<'a> {
     depth: usize,
     /// The frame of the function being generated.
     frame: Frame,
+    /// The function being generated.
+    current_fn: FnId,
     /// The label of the function's epilogue, where `return` jumps.
     return_label: String,
     /// Enclosing loops, innermost last.
@@ -406,8 +409,8 @@ impl<'a> Codegen<'a> {
         self.runtime();
 
         let program = self.program;
-        for def in &program.fns {
-            self.function(def)?;
+        for (index, def) in program.fns.iter().enumerate() {
+            self.function(FnId(index), def)?;
         }
 
         self.panic_stubs();
@@ -495,9 +498,10 @@ impl<'a> Codegen<'a> {
 
     // ---- Functions ----------------------------------------------------
 
-    fn function(&mut self, def: &'a FnDef) -> Result<(), CompileError> {
-        // Struct-typed locals and return values need phase 5.
-        for local in &def.locals {
+    fn function(&mut self, id: FnId, def: &'a FnDef) -> Result<(), CompileError> {
+        // Struct-typed parameters and return values need phase 5.
+        for param in &def.params {
+            let local = &def.locals[param.0];
             if let Ty::Struct(_) = local.ty {
                 return Err(self.struct_error(local.span));
             }
@@ -508,6 +512,7 @@ impl<'a> Codegen<'a> {
 
         self.depth = 0;
         self.frame = self.build_frame(def);
+        self.current_fn = id;
         self.loops.clear();
         self.return_label = format!(".L.return.{}", def.name);
 
@@ -605,10 +610,11 @@ impl<'a> Codegen<'a> {
         match &stmt.kind {
             StmtKind::Let { local, init } => {
                 self.expr(init)?;
-                if !self.is_zero_sized(init.ty) {
-                    let slot = self.slot(*local);
-                    self.emit(&format!("movq %rax, {slot}"));
-                }
+                let offset = self.frame.locals[local.0];
+                let name = self.locals_name(*local);
+                // A struct is copied into the new local's slot, so later
+                // changes to the source don't affect it (and vice versa).
+                self.store_rax(init.ty, "%rbp", offset, &name);
             }
             StmtKind::Expr { expr, .. } => self.expr(expr)?,
         }
@@ -651,20 +657,7 @@ impl<'a> Codegen<'a> {
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs)?,
-            ExprKind::Assign { target, value } if matches!(value.ty, Ty::Struct(_)) => {
-                return Err(self.struct_error(target.span));
-            }
-            ExprKind::Assign { target, value } => match &target.kind {
-                ExprKind::Local(id) => {
-                    self.expr(value)?;
-                    if !self.is_zero_sized(value.ty) {
-                        let slot = self.slot(*id);
-                        self.emit(&format!("movq %rax, {slot}"));
-                    }
-                }
-                // The only other target is a field, whose base is a struct.
-                _ => return Err(self.struct_error(target.span)),
-            },
+            ExprKind::Assign { target, value } => self.assign(target, value)?,
             ExprKind::Call { func, args } => self.call(*func, args)?,
             ExprKind::If {
                 cond,
@@ -751,6 +744,56 @@ impl<'a> Codegen<'a> {
             }
         }
         Ok(())
+    }
+
+    /// `target = value`.
+    ///
+    /// Rust evaluates the value first, then the place. A place here is a
+    /// local or a chain of fields rooted at one (`r.top_left.x`), so its
+    /// address is the local's slot plus constant offsets: computing it has
+    /// no effects and needs no code.
+    ///
+    /// Struct values are copied word by word straight into the place, with
+    /// no intermediate temp. That is safe because the source and the
+    /// destination are always either the same bytes or disjoint:
+    ///
+    /// - A literal or a call result lives in a temp, which no place can
+    ///   name.
+    /// - Otherwise the source is itself a local or field (`p = q`,
+    ///   `p.a = p.b`, or an `if`/block whose value is one). Two different
+    ///   locals never overlap, and two different fields of one struct don't
+    ///   either. The only way to overlap partially would be for one to
+    ///   contain the other, as in `x.f = x.f.g`, but that needs `x.f.g` to
+    ///   have the same type as `x.f`: a struct containing itself, which the
+    ///   type checker rejects as a recursive type.
+    /// - Copying bytes onto themselves (`p = p`) changes nothing.
+    fn assign(&mut self, target: &Expr, value: &Expr) -> Result<(), CompileError> {
+        self.expr(value)?;
+        let (offset, text) = self.place(target);
+        self.store_rax(value.ty, "%rbp", offset, &text);
+        Ok(())
+    }
+
+    /// The frame offset and source text of an assignment target.
+    fn place(&self, target: &Expr) -> (i64, String) {
+        match &target.kind {
+            ExprKind::Local(id) => (self.frame.locals[id.0], self.locals_name(*id)),
+            ExprKind::Field { base, index } => {
+                let (base_offset, base_text) = self.place(base);
+                let Ty::Struct(id) = base.ty else {
+                    unreachable!("typeck allows field access only on structs");
+                };
+                let offset = self.layouts.of(id).offsets[*index] as i64;
+                let name = &self.program.structs[id.0].fields[*index].name;
+                (base_offset + offset, format!("{base_text}.{name}"))
+            }
+            _ => unreachable!("the parser only allows locals and fields as targets"),
+        }
+    }
+
+    fn locals_name(&self, id: LocalId) -> String {
+        let def = &self.program.fns[self.current_fn.0];
+        def.locals[id.0].name.clone()
     }
 
     /// Stores the value in %rax, of type `ty`, at `offset(base)`. For a
@@ -1098,13 +1141,13 @@ mod tests {
 
     #[test]
     fn structs_are_rejected_at_the_first_struct_value() {
-        let source = "struct P { x: i64 }\nfn main() -> i64 { let p = P { x: 1 }; 0 }";
+        let source = "struct P { x: i64 }\nfn f(p: P) {}\nfn main() {}";
         let err = compile(source).unwrap_err();
         assert_eq!(
             err.message,
             "structs are not supported by codegen yet (phase 5)"
         );
-        // The local `p`.
-        assert_eq!(err.span, Span::new(43, 44));
+        // The parameter `p`.
+        assert_eq!(err.span, Span::new(25, 26));
     }
 }
