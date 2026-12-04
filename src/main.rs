@@ -6,8 +6,8 @@
 //! At `-O1`, constant folding (`fold`) runs on the typed tree before
 //! codegen. At `-O2`, the typed tree is folded, lowered to three-address
 //! code (`lower`), cleaned up and folded again on its control-flow graph
-//! (`cfg`), simplified using liveness (`simplify`), and turned into
-//! assembly by `tac_codegen`.
+//! (`cfg`), simplified using liveness (`simplify`), given registers
+//! (`regalloc`), and turned into assembly by `tac_codegen`.
 
 mod asm;
 mod ast;
@@ -55,9 +55,9 @@ Optimization:
                       operands, fuse compares into branches, and clean up
                       the instructions with a peephole pass
   -O2                 fold constants, lower to three-address code, clean
-                      up its control-flow graph and fold again, then
-                      generate code naively from it (not faster than -O1
-                      yet: there is no register allocation)
+                      up its control-flow graph and fold again, remove
+                      dead code, allocate registers by linear scan, and
+                      lay blocks out for fall-through
   -O0                 don't optimize (the default)
 
 Inspection (each stops after its own phase):
@@ -78,7 +78,9 @@ Inspection (each stops after its own phase):
 Debugging:
   --debug-checks      make every function panic if %rsp is misaligned on
                       entry, and fill its frame with garbage before it
-                      returns (--check-stack-alignment is an alias)
+                      returns; make the program panic if main changes a
+                      callee-saved register (--check-stack-alignment is
+                      an alias)
 
 With no option, ferrite type-checks the file and reports whether it succeeded.";
 
