@@ -7,7 +7,7 @@ The goal is a small, readable compiler with every stage written by hand: a lexer
 
 ## Status
 
-**Phases 1 to 4 are done:** the lexer, parser, type checker, and code generation for everything except structs. Programs that use structs fail with "structs are not supported by codegen yet (phase 5)".
+**Phases 1 to 5 are done:** the lexer, parser, type checker, and code generation for the whole subset, structs included.
 
 Building programs needs x86-64 Linux and GNU binutils (`as` and `ld`).
 
@@ -20,10 +20,11 @@ cargo run -- examples/fib.rs            # type-check only; prints "type-checked 
 cargo run -- examples/fib.rs --tokens   # print the token stream
 cargo run -- examples/fib.rs --ast      # print the syntax tree
 cargo run -- examples/fib.rs --hir      # print the type-checked tree
+cargo run -- examples/rect.rs --layout  # print the memory layout of every struct
 cargo test                              # unit, CLI and end-to-end tests
 ```
 
-`--tokens`, `--ast` and `--hir` stop after their own phase, so they still work on files that fail later phases. `--check-stack-alignment` is a debugging flag: it makes every function panic if `%rsp` is not 16-byte aligned on entry. The end-to-end tests use it.
+`--tokens`, `--ast`, `--hir` and `--layout` stop after their own phase, so they still work on files that fail later phases. `--check-stack-alignment` is a debugging flag: it makes every function panic if `%rsp` is not 16-byte aligned on entry. The end-to-end tests use it.
 
 `--ast` prints one node per line, with each node's `[line:column]`. A child that plays a specific role in its parent is labelled with it:
 
@@ -135,19 +136,92 @@ Every ferrite function `f` is emitted as the symbol `_fe_f`. Runtime routines ar
 ### Frame layout
 
 ```text
-  24(%rbp)   8th argument          \  only for functions with more
-  16(%rbp)   7th argument          /  than 6 parameters
+  24(%rbp)   8th argument word     \  only when there are more
+  16(%rbp)   7th argument word     /  than 6 argument words
    8(%rbp)   return address
    0(%rbp)   caller's %rbp
-  -8(%rbp)   local 0 (the first parameter)
- -16(%rbp)   local 1
-     ...     one 8-byte slot per local, rounded up to 16 bytes
-             temporaries pushed while evaluating expressions
+  -8(%rbp)   hidden return pointer    only if the function returns a struct
+     ...     the locals, in order: parameters first, then each `let`
+     ...     the temps (struct literals, call results, argument copies)
+             (the total is rounded up to 16 bytes)
+             values pushed while evaluating expressions
 ```
 
-Every local has its own slot, at `-8*(id+1)(%rbp)`. That includes parameters and each shadowing `let`. The prologue copies the parameters into their slots: from the registers for the first six, from the caller's stack for the rest.
+The frame is laid out once per function, before its code is generated. Every local has its own slot, sized to its type: 8 bytes for `i64` and `bool`, the struct's size for a struct, and nothing for `()` or an empty struct. That includes parameters and each shadowing `let`. The prologue copies the parameters into their slots: from the registers for the first six argument words, from the caller's stack for the rest. Each function's `-S` output starts with a comment listing its frame:
+
+```text
+    # frame: 64 bytes
+    #   -8    hidden return pointer
+    #   -24   parameter a: Point (16 bytes)
+    #   -40   parameter b: Point (16 bytes)
+    #   -56   literal: Point (16 bytes) at 10:5
+```
 
 Expressions are compiled for a stack machine. Each expression leaves its value in `%rax`. A binary operator evaluates its left side and pushes it, evaluates its right side into `%rdi`, pops the left side back into `%rax`, and then operates. `return` jumps to the function's epilogue, which restores `%rsp` from `%rbp`. `break` first drops any temporaries pushed since its loop started, then jumps to the loop's end.
+
+### Structs
+
+**Layout.** `i64` and `bool` fields take 8 bytes, `()` fields take none. A struct field is stored inline, with no pointer. Fields are laid out in declaration order, each at the sum of the sizes before it. Every size is a multiple of 8, so with 8-byte alignment there is never padding. A struct with no fields, or only `()` fields, has size 0. `--layout` prints the result:
+
+```text
+struct Rect (size 32)
+  0   top_left: Point
+  16  bottom_right: Point
+```
+
+**Values.** A scalar expression leaves its value in `%rax`. A struct expression leaves the *address* of its value in `%rax`: a local's slot (`leaq -16(%rbp), %rax`), a field inside it (the struct's address plus the field's offset), or a temp. Whoever uses a struct value copies it right away, so an address is never held across anything that could change what it points to. That is what makes `if`/`else` and blocks whose value is a struct safe. Copies are unrolled 8-byte moves through `%r11`, and a 0-byte copy emits nothing.
+
+**Temps.** Before generating a function, a pre-pass gives a frame slot to every struct literal, every call that returns a struct, and every struct-typed call argument. A literal's fields are stored into its temp, in the order the source writes them (`eval_order` in the HIR), not declaration order. Temps are never shared, even between expressions whose values are never live at the same time. Reusing them would shrink frames, and is left as a future optimization.
+
+**Assignment.** `let` and `=` copy the struct into the target slot. `=` evaluates the value first, then the place. A place is a local or a chain of fields on one (`r.top_left.x`), so its address is the local's offset plus the field offsets, a constant, and computing it emits no code. Copying straight into the place, with no intermediate temp, is safe: the source is a temp (which no place can name), the same bytes as the destination (`p = p`), or a disjoint local or field. Partial overlap would need a struct that contains itself, which the type checker rejects.
+
+**Struct arguments.** Each struct argument is copied into its own temp as soon as it is evaluated, and the temp's address is passed as the argument word. Copying at that point, not at the call, means `f(p, { p.x = 5; 0 })` passes the old `p`. The callee's prologue copies from that address into the parameter's own slot.
+
+**Struct returns.** A function that returns a struct takes a hidden first argument: the address to write its result to. It goes in `%rdi`, so the real arguments move one register later, and the 6-register cutoff moves with them: such a function has only 5 register parameters. The caller passes the address of a temp. The callee saves the pointer in its frame, and its return label copies the result through it and returns the same address in `%rax`. This is what System V does for structs returned in memory. The end of the body and every `return` reach that label, so both copy. Here `main` calls `fn add(a: Point, b: Point) -> Point` from `examples/point.rs`:
+
+```text
+    # 19:5: let sum = add(p, q);
+    leaq -128(%rbp), %rax      # hidden return pointer
+    pushq %rax
+    leaq -16(%rbp), %rax
+    # copy 16 bytes to the argument copy
+    movq 0(%rax), %r11
+    movq %r11, -96(%rbp)
+    movq 8(%rax), %r11
+    movq %r11, -88(%rbp)
+    leaq -96(%rbp), %rax       # pass the copy's address
+    pushq %rax
+    ...                          (q, the same way, into -112(%rbp))
+    subq $8, %rsp              # align the stack for the call
+    movq 24(%rsp), %rdi
+    movq 16(%rsp), %rsi
+    movq 8(%rsp), %rdx
+    call _fe_add
+    addq $32, %rsp
+    # copy 16 bytes to sum
+    movq 0(%rax), %r11
+    movq %r11, -48(%rbp)
+    ...
+```
+
+and `add` ends with:
+
+```text
+    leaq -56(%rbp), %rax       # the Point literal
+.L.return.add:
+    movq -8(%rbp), %rdx        # hidden return pointer
+    # copy 16 bytes to the caller's result temp
+    movq 0(%rax), %r11
+    movq %r11, 0(%rdx)
+    movq 8(%rax), %r11
+    movq %r11, 8(%rdx)
+    movq %rdx, %rax
+    movq %rbp, %rsp
+    popq %rbp
+    ret
+```
+
+Small structs never go in registers, unlike real System V, which returns and passes structs of up to 16 bytes in registers. That only matters for calling C, which ferrite programs can't do.
 
 ### Arithmetic and panics
 
@@ -176,12 +250,15 @@ The assembly is meant to be read side by side with the source:
 
 - Each function starts with a comment showing its ferrite signature.
 - Each statement, and each block's tail expression, starts with a comment giving its `line:column` and the source line.
+- Each function's frame layout is listed in a comment before its prologue.
 - Labels are local and numbered: `.L.else.3`, `.L.if_end.3`, `.L.while.5`, `.L.while_end.5`, `.L.div_ok.7`, `.L.return.fib`. Related labels share a number.
 
 ```text
 # fn fib(n: i64) -> i64
     .globl _fe_fib
 _fe_fib:
+    # frame: 16 bytes
+    #   -8    parameter n: i64
     pushq %rbp
     movq %rsp, %rbp
     subq $16, %rsp
@@ -207,6 +284,7 @@ src/
   hir.rs          the typed tree: resolved locals, functions, fields and structs
   typeck.rs       name resolution and type checking (AST -> HIR), with its unit tests
   hir_printer.rs  the tree printed by --hir
+  layout.rs       struct sizes and field offsets, and the --layout output
   codegen.rs      HIR -> x86-64 assembly, including the runtime
   driver.rs       runs `as` and `ld`, and runs the compiled program
 tests/
@@ -229,5 +307,5 @@ examples/
 2. **Parser** (done). An AST with a span on every node, recursive descent for items and statements, Pratt parsing for expressions, and the `--ast` flag. Error recovery (reporting more than one error per run) is left for later.
 3. **Type checker** (done). Two passes: first collect declarations, then check bodies with a scope stack. Produces the HIR, with the `--hir` flag. Error recovery is left for later, as in the parser.
 4. **Code generation for scalars** (done). A stack machine over the HIR, the System V calling convention including stack arguments, runtime panics for division, a no-libc runtime, the `-S`, `-o` and `--run` options, and an end-to-end test suite.
-5. **Structs.** Memory layout, struct literals, field access, and passing and returning structs. Struct literal fields must be evaluated in source order (`eval_order` in the HIR), not declaration order.
+5. **Structs** (done). Memory layout with `--layout`, per-function frames with temps, struct literals evaluated in source order, field access, copies on `let`, assignment and argument passing, and struct returns through a hidden pointer.
 6. **Tooling.** Better diagnostics and error recovery.
