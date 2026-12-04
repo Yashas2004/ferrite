@@ -100,7 +100,7 @@ pub fn generate(program: &Program, source: &str, options: Options) -> Result<Str
 /// A runtime panic the program may raise. Each one used gets a message in
 /// `.rodata` and a small stub that passes the message to `_fe.panic`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Panic {
+pub enum Panic {
     DivideByZero,
     RemainderByZero,
     DivideOverflow,
@@ -110,7 +110,7 @@ enum Panic {
 
 impl Panic {
     /// The message, worded as in Rust.
-    fn message(self) -> &'static str {
+    pub fn message(self) -> &'static str {
         match self {
             Panic::DivideByZero => "attempt to divide by zero",
             Panic::RemainderByZero => "attempt to calculate the remainder with a divisor of zero",
@@ -122,7 +122,7 @@ impl Panic {
 
     /// The suffix of this panic's labels: `.L.panic.<name>` for the stub
     /// and `.L.msg.<name>` for the message.
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Panic::DivideByZero => "divide_by_zero",
             Panic::RemainderByZero => "remainder_by_zero",

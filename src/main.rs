@@ -17,6 +17,9 @@ mod lexer;
 mod parser;
 mod peephole;
 mod span;
+// Until the -O2 pipeline is wired up, parts of the TAC IR are unused.
+#[allow(dead_code)]
+mod tac;
 mod token;
 mod typeck;
 mod types;
