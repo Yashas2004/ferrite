@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+      # Every example must compile at -O2 and run to completion. The exit
+      # status is the program's result, not a pass or fail: what fails is
+      # a compile error (no "exit status" line), a panic (status 101) or a
+      # signal ("terminated by signal").
+      - name: Run every example at -O2
+        run: |
+          cargo build --quiet
+          failed=0
+          for example in examples/*.rs; do
+            status=0
+            output=$(target/debug/ferrite "$example" --run -O2) || status=$?
+            last=$(printf '%s\n' "$output" | tail -n 1)
+            echo "$example: $last"
+            if [[ $last != "exit status: "* || $status -eq 101 ]]; then
+              echo "::error file=$example::did not run to completion: $last"
+              failed=1
+            fi
+          done
+          exit "$failed"
