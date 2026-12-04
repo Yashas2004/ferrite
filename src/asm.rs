@@ -109,6 +109,20 @@ impl Cond {
             Cond::Ge => "ge",
         }
     }
+
+    /// The condition that holds exactly when this one doesn't.
+    pub fn invert(self) -> Cond {
+        match self {
+            Cond::E => Cond::Ne,
+            Cond::Ne => Cond::E,
+            Cond::Z => Cond::Nz,
+            Cond::Nz => Cond::Z,
+            Cond::L => Cond::Ge,
+            Cond::Le => Cond::G,
+            Cond::G => Cond::Le,
+            Cond::Ge => Cond::L,
+        }
+    }
 }
 
 /// One line of assembly. Operands are in AT&T order: source first.
@@ -287,5 +301,25 @@ _fe_f:
 
 ";
         assert_eq!(emit(&lines), expected);
+    }
+
+    #[test]
+    fn conditions_invert() {
+        let all = [
+            Cond::E,
+            Cond::Ne,
+            Cond::Z,
+            Cond::Nz,
+            Cond::L,
+            Cond::Le,
+            Cond::G,
+            Cond::Ge,
+        ];
+        for cond in all {
+            assert_ne!(cond.invert(), cond);
+            assert_eq!(cond.invert().invert(), cond);
+        }
+        assert_eq!(Cond::L.invert(), Cond::Ge);
+        assert_eq!(Cond::Le.invert(), Cond::G);
     }
 }

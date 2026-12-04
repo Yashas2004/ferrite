@@ -819,9 +819,7 @@ impl<'a> Codegen<'a> {
                 let start = format!(".L.while.{id}");
                 let end = format!(".L.while_end.{id}");
                 self.emit_label(&start);
-                self.expr(cond)?;
-                self.emit(Inst::Test(reg(Reg::Rax), reg(Reg::Rax)));
-                self.emit(Inst::Jcc(Cond::E, end.clone()));
+                self.jump_if_false(cond, &end)?;
                 self.loop_body(body, &end)?;
                 self.emit(Inst::Jmp(start));
                 self.emit_label(&end);
@@ -1006,9 +1004,7 @@ impl<'a> Codegen<'a> {
         let else_label = format!(".L.else.{id}");
         let end = format!(".L.if_end.{id}");
 
-        self.expr(cond)?;
-        self.emit(Inst::Test(reg(Reg::Rax), reg(Reg::Rax)));
-        self.emit(Inst::Jcc(Cond::E, else_label.clone()));
+        self.jump_if_false(cond, &else_label)?;
         self.block(then_block)?;
         self.emit(Inst::Jmp(end.clone()));
         self.emit_label(&else_label);
@@ -1018,6 +1014,101 @@ impl<'a> Codegen<'a> {
             None => {}
         }
         self.emit_label(&end);
+        Ok(())
+    }
+
+    /// Evaluates the condition of an `if` or `while`, jumping to `target`
+    /// if it is false and falling through if it is true.
+    fn jump_if_false(&mut self, cond: &Expr, target: &str) -> Result<(), CompileError> {
+        if self.options.opt_level == 0 {
+            self.expr(cond)?;
+            self.emit(Inst::Test(reg(Reg::Rax), reg(Reg::Rax)));
+            self.emit(Inst::Jcc(Cond::E, target.to_string()));
+            return Ok(());
+        }
+        self.branch(cond, target, false)
+    }
+
+    /// -O1: evaluates the `bool` expression `cond` for its effect on
+    /// control flow only, jumping to `target` if its value is `jump_if`
+    /// and falling through otherwise. No 0/1 value is ever made:
+    ///
+    /// - A comparison becomes `cmpq` and a conditional jump, inverted when
+    ///   jumping on false: `if a < b` jumps to the else branch with `jge`.
+    /// - `&&` and `||` become chains of such jumps. In `a && b` jumping on
+    ///   false, either side being false jumps straight to `target`. Jumping
+    ///   on true, a false `a` skips `b` through a local label.
+    /// - `!x` flips `jump_if`. A literal is an unconditional jump or
+    ///   nothing.
+    /// - Anything else is evaluated into %rax and tested.
+    ///
+    /// Every path leaves `depth` as it found it.
+    fn branch(&mut self, cond: &Expr, target: &str, jump_if: bool) -> Result<(), CompileError> {
+        match &cond.kind {
+            ExprKind::Binary { op, lhs, rhs } if op.is_comparison() => {
+                let condition = comparison_cond(*op);
+                self.compare_operands(lhs, rhs)?;
+                let jump = if jump_if {
+                    condition
+                } else {
+                    condition.invert()
+                };
+                self.emit(Inst::Jcc(jump, target.to_string()));
+            }
+            ExprKind::Binary { op, lhs, rhs } if *op == BinaryOp::And || *op == BinaryOp::Or => {
+                // `a && b` is false as soon as `a` is; `a || b` is true as
+                // soon as `a` is. That is when `a` alone decides.
+                let decides = *op == BinaryOp::Or;
+                if jump_if == decides {
+                    // Jumping when `a` decides: both sides jump to target.
+                    self.branch(lhs, target, jump_if)?;
+                    self.branch(rhs, target, jump_if)?;
+                } else {
+                    // Jumping only on the other outcome, which needs both
+                    // sides: when `a` decides, skip `b` and fall through.
+                    let skip = self.new_label(if *op == BinaryOp::And {
+                        "and_skip"
+                    } else {
+                        "or_skip"
+                    });
+                    self.branch(lhs, &skip, decides)?;
+                    self.branch(rhs, target, jump_if)?;
+                    self.emit_label(&skip);
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                expr: operand,
+            } => self.branch(operand, target, !jump_if)?,
+            ExprKind::BoolLit(value) => {
+                if *value == jump_if {
+                    self.emit(Inst::Jmp(target.to_string()));
+                }
+            }
+            _ => {
+                self.expr(cond)?;
+                self.emit(Inst::Test(reg(Reg::Rax), reg(Reg::Rax)));
+                let jump = if jump_if { Cond::Ne } else { Cond::E };
+                self.emit(Inst::Jcc(jump, target.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets the flags for `lhs <compared with> rhs`: `cmpq rhs, lhs`, with
+    /// `lhs` in %rax and `rhs` as a direct operand if it can be one.
+    fn compare_operands(&mut self, lhs: &Expr, rhs: &Expr) -> Result<(), CompileError> {
+        if let Some(operand) = self.simple_operand(rhs) {
+            self.expr(lhs)?;
+            self.emit(Inst::Cmp(operand, reg(Reg::Rax)));
+            return Ok(());
+        }
+        self.expr(lhs)?;
+        self.push_rax();
+        self.expr(rhs)?;
+        self.emit(Inst::Mov(reg(Reg::Rax), reg(Reg::Rdi)));
+        self.pop(Reg::Rax);
+        self.emit(Inst::Cmp(reg(Reg::Rdi), reg(Reg::Rax)));
         Ok(())
     }
 
@@ -1173,12 +1264,12 @@ impl<'a> Codegen<'a> {
             BinaryOp::Sub => self.emit(Inst::Sub(rdi, rax)),
             BinaryOp::Mul => self.emit(Inst::Imul(rdi, rax)),
             BinaryOp::Div | BinaryOp::Rem => self.division(op),
-            BinaryOp::Eq => self.compare(Cond::E),
-            BinaryOp::Ne => self.compare(Cond::Ne),
-            BinaryOp::Lt => self.compare(Cond::L),
-            BinaryOp::Le => self.compare(Cond::Le),
-            BinaryOp::Gt => self.compare(Cond::G),
-            BinaryOp::Ge => self.compare(Cond::Ge),
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => self.compare(comparison_cond(op)),
             BinaryOp::And | BinaryOp::Or => unreachable!("handled above"),
         }
         Ok(())
@@ -1240,12 +1331,12 @@ impl<'a> Codegen<'a> {
                     _ => self.division(op),
                 }
             }
-            BinaryOp::Eq => self.compare_with(Cond::E, operand),
-            BinaryOp::Ne => self.compare_with(Cond::Ne, operand),
-            BinaryOp::Lt => self.compare_with(Cond::L, operand),
-            BinaryOp::Le => self.compare_with(Cond::Le, operand),
-            BinaryOp::Gt => self.compare_with(Cond::G, operand),
-            BinaryOp::Ge => self.compare_with(Cond::Ge, operand),
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => self.compare_with(comparison_cond(op), operand),
             BinaryOp::And | BinaryOp::Or => {
                 unreachable!("short-circuit operators are handled apart")
             }
@@ -1290,6 +1381,19 @@ impl<'a> Codegen<'a> {
         } else {
             self.emit(Inst::Movabs(imm(value), Reg::Rax));
         }
+    }
+}
+
+/// The condition under which comparison `op` is true.
+fn comparison_cond(op: BinaryOp) -> Cond {
+    match op {
+        BinaryOp::Eq => Cond::E,
+        BinaryOp::Ne => Cond::Ne,
+        BinaryOp::Lt => Cond::L,
+        BinaryOp::Le => Cond::Le,
+        BinaryOp::Gt => Cond::G,
+        BinaryOp::Ge => Cond::Ge,
+        _ => unreachable!("not a comparison: {op:?}"),
     }
 }
 
@@ -1531,6 +1635,63 @@ mod tests {
             "{body:#?}"
         );
         assert!(body.contains(&"addq %rdi, %rax".to_string()));
+    }
+
+    #[test]
+    fn o1_fuses_compares_into_branches() {
+        let source = "fn g(a: i64, b: i64) -> i64 { if a < b { 1 } else { 2 } }\nfn main() {}";
+        let body = body_of(&asm_o1(source), "g");
+        // Jump to the else branch when a < b is false: jge.
+        let position = body.iter().position(|line| line == "cmpq -16(%rbp), %rax");
+        let position = position.expect("a fused compare");
+        assert_eq!(body[position + 1], "jge .L.else.0");
+        assert!(
+            !body.iter().any(|line| line.starts_with("set")),
+            "{body:#?}"
+        );
+    }
+
+    #[test]
+    fn o1_and_or_become_jump_chains() {
+        let source = "fn g(a: i64, b: i64) -> i64 {\n\
+             if a < 1 && b > 2 { 1 } else { 2 }\n\
+             }\n\
+             fn h(a: i64, b: i64) -> i64 {\n\
+             if a == 1 || !(b != 2) { 1 } else { 2 }\n\
+             }\n\
+             fn main() {}";
+        let out = asm_o1(source);
+        // &&: either side false jumps to the else branch.
+        let g = body_of(&out, "g");
+        let expected = [
+            "cmpq $1, %rax",
+            "jge .L.else.0",
+            "cmpq $2, %rax",
+            "jle .L.else.0",
+        ];
+        for line in expected {
+            assert!(g.contains(&line.to_string()), "{line} missing in {g:#?}");
+        }
+        // ||: a true left side skips the right side; `!` flips the jump.
+        let h = body_of(&out, "h");
+        let expected = [
+            "cmpq $1, %rax",
+            "je .L.or_skip.2",
+            "cmpq $2, %rax",
+            // !(b != 2) is false exactly when b != 2.
+            "jne .L.else.1",
+            ".L.or_skip.2:",
+        ];
+        for line in expected {
+            assert!(h.contains(&line.to_string()), "{line} missing in {h:#?}");
+        }
+        for body in [g, h] {
+            assert!(
+                !body
+                    .iter()
+                    .any(|line| line.starts_with("set") || line.starts_with("movzbq"))
+            );
+        }
     }
 
     #[test]
