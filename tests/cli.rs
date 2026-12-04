@@ -438,3 +438,13 @@ fn cfg_dot_prints_a_digraph_per_function() {
     assert!(out.contains("  bb1 -> bb3;\n"), "{out}");
     assert!(out.contains("branch n < 2 then bb1 else bb2\\l"), "{out}");
 }
+
+#[test]
+fn liveness_flag_annotates_blocks_and_instructions() {
+    let output = ferrite(&["examples/fib.rs", "--liveness"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("bb0:  # entry; in: {n}; out: {n}\n"), "{out}");
+    assert!(out.contains("bb3:  # preds: bb1, bb2; in: {t1}; out: {}\n"), "{out}");
+    assert!(out.contains("  t3 = call fib(t2)         # live: {n, t3}\n"), "{out}");
+}
