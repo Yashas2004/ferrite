@@ -48,6 +48,7 @@ use crate::error::CompileError;
 use crate::hir::StmtKind;
 use crate::hir::{Block, ElseBranch, Expr, ExprKind, FnDef, FnId, LocalId, Program, Stmt};
 use crate::layout::Layouts;
+use crate::peephole;
 use crate::span::{LineIndex, Span};
 use crate::types::Ty;
 
@@ -706,6 +707,9 @@ impl<'a> Codegen<'a> {
         self.emit(Inst::Pop(reg(Reg::Rbp)));
         self.emit(Inst::Ret);
         self.emit(Inst::Blank);
+        if self.options.opt_level >= 1 {
+            peephole::optimize(&mut self.lines);
+        }
         self.finish_lines();
         Ok(())
     }

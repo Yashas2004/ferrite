@@ -15,6 +15,7 @@ mod hir_printer;
 mod layout;
 mod lexer;
 mod parser;
+mod peephole;
 mod span;
 mod token;
 mod typeck;

@@ -66,6 +66,22 @@ impl Operand {
     pub fn mem(base: Reg, disp: i64) -> Operand {
         Operand::Mem { base, disp }
     }
+
+    /// Does this operand read or write `reg`, as itself or in an address?
+    /// %al counts as part of %rax.
+    pub fn uses(&self, reg: Reg) -> bool {
+        match self {
+            Operand::Reg(own) => same_register(*own, reg),
+            Operand::Mem { base, .. } => same_register(*base, reg),
+            Operand::Imm(_) | Operand::Hex(_) | Operand::RipLabel(_) => false,
+        }
+    }
+}
+
+/// Are `a` and `b` the same register, or parts of one?
+fn same_register(a: Reg, b: Reg) -> bool {
+    let widen = |reg: Reg| if reg == Reg::Al { Reg::Rax } else { reg };
+    widen(a) == widen(b)
 }
 
 impl fmt::Display for Operand {

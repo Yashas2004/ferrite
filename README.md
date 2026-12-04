@@ -288,6 +288,7 @@ src/
   layout.rs       struct sizes and field offsets, and the --layout output
   asm.rs          the instruction IR (Inst, Operand) and the AT&T emitter
   codegen.rs      HIR -> instructions, including the runtime
+  peephole.rs     -O1: small rewrites of each function's instructions
   driver.rs       runs `as` and `ld`, and runs the compiled program
 tests/
   cli.rs          tests of the binary's options and output (snapshots, errors, -S, -o, --run)
